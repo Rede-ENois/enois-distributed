@@ -1,0 +1,4 @@
+package engine.grpc
+
+// The balancing policy picks the target for every forwarded call.
+enum GrpcBalance { ROUND_ROBIN, LEAST_INFLIGHT }

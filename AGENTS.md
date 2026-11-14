@@ -1,0 +1,149 @@
+# AGENTS.md
+
+Kof coding notes for `enois-distributed` — the language facts, conventions
+and limitations that apply when writing Kof code in this project, so they do
+not have to be re-derived from context. Facts marked "verified" were
+confirmed with minimal compile/run probes against the toolchain below; if a
+probe falsifies one, update this file.
+
+## Toolchain facts needed to compile Kof here
+
+- Kof 0.7.0 distribution: `~/.local/share/kof/kof-0.7.0-linux-x86_64/`
+  (`bin/kof`, `lib/kof.jar`, embedded `jdk/`). `lib/kof.jar` contains JDK 25
+  class files (class version 69): any javac or source-launcher run against
+  it must use the distribution's embedded `jdk/bin/java`, never the system
+  JDK.
+- Maven is not on PATH; the scripts expect `MVN=/tmp/apache-maven-3.9.9/bin/mvn`.
+- Build produces `target/kof` (Kof classes), `target/classes` (Java interop)
+  and `target/classpath.txt` (runtime dependencies); run Kof artifacts with
+  those jars plus Kof's `lib/kof.jar` on the classpath.
+- Kof language reference: `/home/mrfoxxo/tools/kof4j/`
+  (`learn/NN-*.md`, `docs/language-reference/*.md`).
+
+## Module and file rules
+
+- A module is a source directory: all `.kf` files in one directory share a
+  module, and the module may contain exactly one `main()` (PKG002 otherwise).
+  Building a single file compiles the whole containing directory. Library
+  packages (`src/engine/grpc`) therefore have no `main()`; only the app entry
+  point does.
+- Top-level functions of the same package resolve across files without
+  imports (shared `validateGrpcMethod` lives in `GrpcClient.kf`, used by
+  `GrpcServer.kf` too). Cross-file *types* of the same package are imported
+  explicitly (`import engine.grpc.GrpcResponse`), and `import pkg.Name`
+  resolves to a file `pkg/Name.kf`: a type declared inside another file
+  (e.g. an enum inside `GrpcLoadBalancer.kf`) cannot be imported by name —
+  give every imported type its own file (PKG006). `import pkg` (directory
+  import) pulls all files of the package instead.
+- `var` is only allowed inside functions; there is no top-level mutable
+  state and no module-level constants. Use functions returning values where
+  a constant is needed (e.g. `grpcStatusCodes()`).
+- `kof check` does not catch lowering bugs; the trusted verification is
+  `kof build` plus actually running the artifact.
+- Verified with probes, Kof 0.7.0: `Int as Long` casts work; the `kof.time`
+  namespace needs `import kof.time` and gives `time.now() -> Long` (epoch
+  millis) and `time.sleep(Int ms)` usable inside spawned tasks; `Set` via
+  `setOf<String>()` works (`add`/`contains`/`size`); enum `==`/`!=` between
+  constants works; a Java method expecting `long` does not widen an `Int`
+  argument (`CountDownLatch.await(2, TimeUnit)` → SEM025; pass `2000L`).
+
+## Language conventions used in this codebase
+
+- Records: field access without parentheses (`response.code`), methods with
+  parentheses (`response.ok()`). Do not mix.
+- Collections are mutable: `Map` (`put`/`get`/`containsKey`/`keys`/`values`/
+  `remove`), `List` (`add`), `Set` (`add`/`contains`/`size`), created via
+  `mapOf`/`listOf`/`setOf` with alternating key/value pairs.
+- `Map.get` returns `V?`; null-narrow with `if (x != null)` before use —
+  after the check the compiler treats the value as non-null.
+- There is no `String(byte[])` constructor in Kof (SEM015); decode bytes via
+  a Java helper or keep the payload opaque.
+- Two-argument `assert(condition, "message")` is available; the message must
+  be a string literal (computed messages are PARSE087), so debug values go
+  through `println` instead.
+- Kof strings are the error channel for user-level validation: `throw "GRPC001: ..."`
+  with a stable `GRPC001` (invalid input) / `GRPC002` (lifecycle) prefix.
+- String building uses `+` concatenation; char comparisons are allowed
+  (`c >= 'a' && c <= 'z'`), and `charAt(i)` returns `Char` (cast to `Int`
+  with `as Int` for numeric comparison).
+- Lambdas: `(Byte[] request) -> GrpcResponse` types; single-expression
+  bodies with braces `{ ... return ... }` for multi-line logic.
+- The public Kof faces are `GrpcClient`, `GrpcServer`, `GrpcResponse`,
+  `GrpcLoadBalancer`, `GrpcBalance`, `GrpcTargetReport` and the `grpc*`
+  credential helpers in `src/engine/grpc`; keep their signatures stable, the
+  tests cover them as a contract.
+
+## Java interop from Kof (verified, Kof 0.7.0)
+
+- Kof `Byte[]` bridges to Java `byte[]` at the ABI level: a Kof class may
+  implement a top-level Java interface whose signature uses `byte[]`, and
+  calls cross correctly in both directions.
+- Kof lambdas do NOT adapt to foreign Java SAM parameters: the typer accepts
+  the call, the runtime throws `IncompatibleClassChangeError`. Write a Kof
+  adapter class that implements the Java interface instead
+  (`GrpcBytesHandler`/`GrpcResponseHandler` implement `UnaryHandler`).
+- Nested Java types (`Outer.Inner`) cannot appear in any Kof type position —
+  `implements`, parameter types, field types, collection value types. The
+  emitted constant-pool reference drops the package (`RawGrpc/UnaryHandler`)
+  and loading fails with `NoClassDefFoundError`. Nested static access is
+  SEM025; importing a nested type is PKG006. Method calls on *values* of
+  such types are fine. Keep nested types behind the tiny Java shims in
+  `src/interop/engine/grpc/`.
+- Generic Java methods infer `Object` as the type argument regardless of the
+  actual descriptor types: `ClientCalls.blockingUnaryCall(...)` needs
+  `payload as Object` and `reply as Byte[]`. There is no implicit upcast —
+  passing/returning `Byte[]` where `Object` is expected needs an explicit
+  `as Object`.
+- `catch (String e)` catches Java exceptions and binds the exception
+  message; a message-less exception binds the string `"null"`. This is the
+  intended failure path for foreign exceptions (gRPC statuses arrive as
+  `"NAME: description"` / `"NAME"` messages, mapped back to numeric codes by
+  `grpcFailure()`/`grpcStatusCodes()` in Kof).
+- Static fields on imported Java classes work (`CallOptions.DEFAULT`,
+  `Status.UNKNOWN`, `Status.fromCodeValue(...)`).
+- Wildcard-typed Java builders (e.g. `ServerBuilder<?>`): assigning the
+  builder to a `var` and calling further setters as statements is the safe,
+  proven form; method chains are fine only where a concrete return type is
+  inferred (`Grpc.newServerBuilderForPort(...).build().start()`).
+- Qualified instantiation `new java.io.File(path)` is allowed per the
+  language reference; this codebase imports the class and writes
+  `new File(path)`.
+- Enum constants and nested access happen only inside the Java shims;
+  Kof reaches them exclusively through their static factory functions
+  (`RawGrpc.unaryMethod`, `RawGrpc.headerKey`, `RawGrpcServer.unary`,
+  `RawGrpcServer.mtls`).
+
+## Runtime behaviors discovered with Kof + gRPC (verified)
+
+- Registering a second gRPC service definition with the same service name
+  silently replaces the first (`UNIMPLEMENTED` for the lost methods);
+  methods must be grouped per service before `addService`. The Kof server
+  does this grouping itself (`byService` map in `GrpcServer.kf`).
+- `Status.toString()` renders `"NAME: description"` or `"NAME"`; that
+  message is what `catch (String e)` sees on the client.
+- Handler lambdas run concurrently on transport threads; never assume
+  ordering between calls. Selection state shared by handler threads and
+  spawned tasks goes through `java.util.concurrent.atomic` (importable from
+  Kof); collections are mutated only during the configuration phase, before
+  the server starts.
+
+## Known upstream bugs and workarounds (Kof 0.7.0)
+
+- `spawn` inside a `try/finally` crashes the compiler (COMP002,
+  `StatementLowererTry` `NoSuchElementException`). Keep `spawn` statements
+  outside `try` blocks; the tests carry a comment pointing here.
+- A lambda or `spawn` body may only touch `public` members of the captured
+  object. The typer accepts `this.privateField` / `this.privateMethod()`
+  inside the lambda, the runtime raises `IllegalAccessError` (the lambda
+  class is outside the nest). Shape the code so lambda entry points are
+  public methods that use privates in their own bodies
+  (`GrpcLoadBalancer.forward`/`probeLoop` are public for this reason).
+- `Map` with `Bool` values crashes the verifier: `Map<String, Bool>` stores
+  a boxed `Boolean` but comparisons/asserts lower it as an int
+  (`VerifyError: Boolean is not assignable to integer`). Never use `Bool`
+  as a `Map` value; `Int` values are fine.
+- `kof translate` translates simple Java (verified on the trivial
+  `UnaryHandler` shim) but rejects qualified/nested types with
+  "qualified type (`new pkg.Class(...)`) is not resolved by the translator".
+  Its output still needs manual fixes for the generic `Object` inference
+  rule above; treat translation as a starting point, not a source of truth.

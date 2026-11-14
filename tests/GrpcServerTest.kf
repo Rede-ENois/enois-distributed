@@ -1,0 +1,250 @@
+import engine.grpc
+import engine.grpc.GrpcResponse
+import engine.grpc.testing.GrpcProbe
+
+// The Kof server speaks standard gRPC: the Kof client calls it with real
+// generated protobuf bytes, and an independent generated-protobuf client
+// calls the same handlers.
+test "kof server answers the kof client and an independent protobuf client", "integration" {
+    var server = grpcServerPlaintext(0)
+    server.handle("enois.testing.Echo/Echo", (request: Byte[]) -> request)
+    server.handleResponse("enois.testing.Echo/Denied",
+        (request: Byte[]) -> GrpcResponse(7, "access denied", new Byte[0]))
+    server.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        var text = "É Nóis — 你好"
+        var reply = client.unary("enois.testing.Echo/Echo", GrpcProbe.message(text), 3000L,
+            mapOf("x-request-id", "server-1"))
+        assert(reply.ok())
+        assert(GrpcProbe.decode(reply.payload()) == text)
+        var empty = client.unary("enois.testing.Echo/Echo", new Byte[0])
+        assert(empty.ok())
+        assert(empty.payload().length == 0)
+
+        var denied = client.unary("enois.testing.Echo/Denied", new Byte[0])
+        assert(!denied.ok())
+        assert(denied.code() == 7)
+        assert(denied.description() == "access denied")
+        assert(denied.payload().length == 0)
+
+        var missing = client.unary("enois.testing.Echo/Missing", new Byte[0])
+        assert(missing.code() == 12, "unregistered methods are UNIMPLEMENTED")
+
+        var probe = GrpcProbe.plaintext("127.0.0.1", server.port())
+        try {
+            assert(probe.echo("java protobuf", 3000L) == "java protobuf")
+        } finally {
+            probe.close()
+        }
+
+        assert(client.close())
+    } finally {
+        assert(server.close())
+    }
+    assert(server.close(), "close is idempotent")
+}
+
+test "handler failure reaches the client as UNKNOWN with the message", "integration" {
+    var server = grpcServerPlaintext(0)
+    server.handle("enois.testing.Echo/Boom", (request: Byte[]) -> {
+        if (request.length >= 0) {
+            throw "kof handler failed"
+        }
+        return new Byte[0]
+    })
+    server.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        var reply = client.unary("enois.testing.Echo/Boom", new Byte[0])
+        assert(reply.code() == 2)
+        assert(reply.description() == "kof handler failed")
+    } finally {
+        assert(client.close())
+        assert(server.close())
+    }
+}
+
+test "oversized replies are limited on the client", "integration" {
+    var server = grpcServerPlaintext(0)
+    server.handle("enois.testing.Echo/Large", (request: Byte[]) -> new Byte[4194305])
+    server.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        var reply = client.unary("enois.testing.Echo/Large", new Byte[0])
+        assert(reply.code() == 8)
+    } finally {
+        assert(client.close())
+        assert(server.close())
+    }
+}
+
+test "server port, registration and lifecycle rules", "integration" {
+    var server = grpcServerPlaintext(0)
+    assert(server.port() == 0, "the configured port is visible before start")
+    server.handle("enois.testing.Echo/Echo", (request: Byte[]) -> request)
+    var rejected = 0
+    try {
+        server.handle("enois.testing.Echo/Echo", (request: Byte[]) -> request)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        server.handleResponse("enois.testing.Echo/Echo",
+            (request: Byte[]) -> GrpcResponse(0, "", new Byte[0]))
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    for (var method in listOf("", "/enois.Echo/Call", "enois.Echo", "enois.Echo/Call/Again")) {
+        try {
+            server.handle(method, (request: Byte[]) -> request)
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+    }
+    assert(rejected == 6)
+    server.start()
+    assert(server.port() > 0, "an ephemeral port is bound at start")
+    rejected = 0
+    try {
+        server.start()
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        server.handle("enois.testing.Echo/Late", (request: Byte[]) -> request)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        server.handleResponse("enois.testing.Echo/Late",
+            (request: Byte[]) -> GrpcResponse(0, "", new Byte[0]))
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    assert(rejected == 3)
+    assert(server.close())
+    rejected = 0
+    try {
+        server.handle("enois.testing.Echo/Late", (request: Byte[]) -> request)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        server.handleResponse("enois.testing.Echo/Late",
+            (request: Byte[]) -> GrpcResponse(0, "", new Byte[0]))
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        server.start()
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    assert(rejected == 3)
+}
+
+test "handlers run concurrently on the server", "integration" {
+    var server = grpcServerPlaintext(0)
+    server.handle("enois.testing.Echo/Echo", (request: Byte[]) -> request)
+    server.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    // spawn stays outside try/finally: kof 0.7.0 crashes lowering that shape (COMP002).
+    var one = spawn client.unary("enois.testing.Echo/Echo", GrpcProbe.message("one"), 3000L, mapOf<String, String>())
+    var two = spawn client.unary("enois.testing.Echo/Echo", GrpcProbe.message("two"), 3000L, mapOf<String, String>())
+    var three = spawn client.unary("enois.testing.Echo/Echo", GrpcProbe.message("three"), 3000L, mapOf<String, String>())
+    var first = await one
+    var second = await two
+    var third = await three
+    try {
+        assert(first.ok() && second.ok() && third.ok())
+        assert(GrpcProbe.decode(first.payload()) == "one")
+        assert(GrpcProbe.decode(second.payload()) == "two")
+        assert(GrpcProbe.decode(third.payload()) == "three")
+    } finally {
+        assert(client.close())
+        assert(server.close())
+    }
+}
+
+test "mTLS server requires trusted client certificates", "integration" {
+    var dir = "target/test-certs"
+    var server = grpcServerMtls(0, dir + "/server.pem", dir + "/server.key", dir + "/ca.pem")
+    var calls = 0
+    server.handle("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        calls = calls + 1
+        return request
+    })
+    server.start()
+    var client = grpcMtls("localhost", server.port(), dir + "/ca.pem", dir + "/client.pem", dir + "/client.key")
+    try {
+        var reply = client.unary("enois.testing.Echo/Echo", GrpcProbe.message("mutual"))
+        assert(reply.ok())
+        assert(GrpcProbe.decode(reply.payload()) == "mutual")
+        var untrusted = grpcTls("localhost", server.port())
+        try {
+            assert(!untrusted.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        } finally {
+            assert(untrusted.close())
+        }
+        var anonymous = grpcTls("localhost", server.port(), dir + "/ca.pem")
+        try {
+            assert(!anonymous.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        } finally {
+            assert(anonymous.close())
+        }
+        var impostor = grpcMtls("localhost", server.port(), dir + "/ca.pem", dir + "/rogue.pem", dir + "/rogue.key")
+        try {
+            assert(!impostor.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        } finally {
+            assert(impostor.close())
+        }
+        assert(calls == 1, "rejected TLS handshakes must never reach a handler")
+    } finally {
+        assert(client.close())
+        assert(server.close())
+    }
+}
+
+test "invalid server configuration is rejected", "unit" {
+    var rejected = 0
+    for (var port in listOf(-1, 65536)) {
+        try {
+            var server = grpcServerPlaintext(port)
+            server.close()
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+    }
+    try {
+        grpcServerTls(50051, "", "target/test-certs/server.key")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        grpcServerTls(50051, "target/test-certs/server.pem", "")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        grpcServerMtls(50051, "target/test-certs/server.pem", "target/test-certs/server.key", "")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    assert(rejected == 5)
+}
+
+test "a closed port refuses connections with a transport status", "integration" {
+    var server = grpcServerPlaintext(0)
+    server.start()
+    var port = server.port()
+    assert(server.close())
+    var client = grpcPlaintext("127.0.0.1", port)
+    try {
+        var reply = client.unary("enois.testing.Echo/Echo", new Byte[0], 2000L, mapOf<String, String>())
+        assert(reply.code() == 14)
+        assert(!reply.ok())
+    } finally {
+        assert(client.close())
+    }
+}

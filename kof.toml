@@ -1,0 +1,9 @@
+[project]
+name = "enois-distributed"
+
+[backend]
+target = "jvm"
+
+[sources]
+app = "src"
+test = "tests"

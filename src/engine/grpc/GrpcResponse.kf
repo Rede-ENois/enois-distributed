@@ -1,0 +1,9 @@
+package engine.grpc
+
+// Numeric codes are the standard gRPC status codes; payload is serialized protobuf.
+record GrpcResponse(Int code, String description, Byte[] payload) {
+    Bool ok() {
+        return code == 0
+    }
+}
+

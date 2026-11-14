@@ -1,0 +1,5 @@
+package engine.grpc
+
+// Point-in-time view of one target for observability.
+record GrpcTargetReport(String name, String host, Int port, Int weight, Bool healthy,
+    Int inFlight, Int successes, Int failures) { }

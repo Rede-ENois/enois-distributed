@@ -1,0 +1,485 @@
+import engine.grpc
+import engine.grpc.GrpcBalance
+import engine.grpc.GrpcResponse
+import engine.grpc.testing.GrpcProbe
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kof.time
+
+test "invalid load balancer configuration is rejected", "unit" {
+    var rejected = 0
+    for (var port in listOf(-1, 65536)) {
+        try {
+            var balancer = grpcLoadBalancerPlaintext(port)
+            balancer.close()
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+    }
+    var balancer = grpcLoadBalancerPlaintext(0)
+    for (var attempt in listOf("alpha", "beta")) {
+        try {
+            balancer.target("", "127.0.0.1", 4000, 1)
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+        try {
+            balancer.target(attempt, "127.0.0.1", 4000, 0)
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+    }
+    try {
+        balancer.target("alpha", "https://backend", 4000, 1)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.target("alpha", "127.0.0.1", 70000, 1)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    assert(balancer.target("alpha", "127.0.0.1", 4000, 3) == balancer,
+        "target returns the balancer")
+    try {
+        balancer.target("alpha", "127.0.0.1", 4001, 1)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.route("")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.route("enois.testing.Echo")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    assert(balancer.route("enois.testing.Echo/Echo") == balancer, "route returns the balancer")
+    try {
+        balancer.route("enois.testing.Echo/Echo")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.timeout(0)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.timeout(-1)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.ejectAfter(0)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.cooldown(-1)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        grpcLoadBalancerTls(50051, "", "target/test-certs/server.key")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        grpcLoadBalancerTls(50051, "target/test-certs/server.pem", "")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        grpcLoadBalancerMtls(50051, "target/test-certs/server.pem", "target/test-certs/server.key", "")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    var empty = grpcLoadBalancerPlaintext(0)
+    try {
+        empty.start()
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    var noRoutes = grpcLoadBalancerPlaintext(0)
+    noRoutes.target("one", "127.0.0.1", 4000, 1)
+    try {
+        noRoutes.start()
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    var noTargets = grpcLoadBalancerPlaintext(0)
+    noTargets.route("enois.testing.Echo/Echo")
+    try {
+        noTargets.start()
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    var early = grpcLoadBalancerPlaintext(0)
+    try {
+        early.healthChecks("enois.testing.Echo/Echo", 100)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    balancer.start()
+    for (var attempt in listOf("one", "two")) {
+        try {
+            balancer.target(attempt, "127.0.0.1", 4000, 1)
+        } catch (String error) {
+            if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+        }
+    }
+    try {
+        balancer.route("enois.testing.Echo/Late")
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.balance(GrpcBalance.LEAST_INFLIGHT)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.timeout(100)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.ejectAfter(1)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.cooldown(1)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.start()
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.healthChecks("enois.testing.Echo/Echo", 50)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.healthChecks("", 100)
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    assert(balancer.healthChecks("enois.testing.Echo/Echo", 100) == balancer,
+        "health checks return the balancer")
+    try {
+        balancer.healthChecks("enois.testing.Echo/Echo", 100)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    assert(balancer.close(), "close reports release")
+    try {
+        balancer.target("late", "127.0.0.1", 4000, 1)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.route("enois.testing.Echo/Late")
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.timeout(100)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.start()
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    try {
+        balancer.healthChecks("enois.testing.Echo/Echo", 100)
+    } catch (String error) {
+        if (error.startsWith("GRPC002")) { rejected = rejected + 1 }
+    }
+    empty.close()
+    noRoutes.close()
+    noTargets.close()
+    assert(rejected == 39)
+    assert(balancer.close(), "close is idempotent")
+}
+
+test "weighted round robin forwards to every target", "integration" {
+    var alpha = grpcServerPlaintext(0)
+    var beta = grpcServerPlaintext(0)
+    var alphaHits = new AtomicInteger(0)
+    var betaHits = new AtomicInteger(0)
+    alpha.handle("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        alphaHits.incrementAndGet()
+        return request
+    })
+    beta.handle("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        betaHits.incrementAndGet()
+        return request
+    })
+    alpha.start()
+    beta.start()
+    var balancer = grpcLoadBalancerPlaintext(0)
+    balancer.target("alpha", "127.0.0.1", alpha.port(), 3)
+    balancer.target("beta", "127.0.0.1", beta.port(), 1)
+    var reports = balancer.targets()
+    assert(reports.size() == 2, "one report per target")
+    assert(reports.get(0).name == "alpha" && reports.get(0).weight == 3)
+    assert(reports.get(1).name == "beta" && reports.get(1).weight == 1)
+    assert(reports.get(0).healthy && reports.get(1).healthy, "fresh targets are healthy")
+    balancer.route("enois.testing.Echo/Echo")
+    balancer.start()
+    var client = grpcPlaintext("127.0.0.1", balancer.port())
+    try {
+        var text = "É Nóis — balanceado"
+        var reply = client.unary("enois.testing.Echo/Echo", GrpcProbe.message(text), 3000L,
+            mapOf<String, String>())
+        assert(reply.ok())
+        assert(GrpcProbe.decode(reply.payload()) == text)
+        for (var round in listOf(1, 2, 3, 4, 5, 6, 7)) {
+            assert(client.unary("enois.testing.Echo/Echo", GrpcProbe.message("x"), 3000L,
+                mapOf<String, String>()).ok())
+        }
+        assert(alphaHits.get() == 6, "weight three takes six of eight calls")
+        assert(betaHits.get() == 2, "weight one takes two of eight calls")
+        var missing = client.unary("enois.testing.Echo/Missing", new Byte[0])
+        assert(missing.code() == 12, "unrouted methods are UNIMPLEMENTED")
+        var after = balancer.targets()
+        assert(after.get(0).successes == 6 && after.get(0).failures == 0)
+        assert(after.get(1).successes == 2 && after.get(1).failures == 0)
+        assert(after.get(0).inFlight == 0 && after.get(1).inFlight == 0)
+        assert(after.get(0).healthy && after.get(1).healthy)
+        var probe = GrpcProbe.plaintext("127.0.0.1", balancer.port())
+        try {
+            assert(probe.echo("java through the balancer", 3000L) == "java through the balancer")
+        } finally {
+            probe.close()
+        }
+        assert(client.close())
+    } finally {
+        assert(balancer.close())
+        assert(alpha.close())
+        assert(beta.close())
+    }
+}
+
+test "least inflight prefers the target with no call in flight", "integration" {
+    var alpha = grpcServerPlaintext(0)
+    var beta = grpcServerPlaintext(0)
+    var alphaHits = new AtomicInteger(0)
+    var betaHits = new AtomicInteger(0)
+    var gate = new CountDownLatch(1)
+    alpha.handle("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        alphaHits.incrementAndGet()
+        gate.countDown()
+        time.sleep(400)
+        return request
+    })
+    beta.handle("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        betaHits.incrementAndGet()
+        return request
+    })
+    alpha.start()
+    beta.start()
+    var balancer = grpcLoadBalancerPlaintext(0)
+    balancer.balance(GrpcBalance.LEAST_INFLIGHT)
+    balancer.target("alpha", "127.0.0.1", alpha.port(), 1)
+    balancer.target("beta", "127.0.0.1", beta.port(), 1)
+    balancer.route("enois.testing.Echo/Echo")
+    balancer.start()
+    var client = grpcPlaintext("127.0.0.1", balancer.port())
+    // spawn stays outside try/finally: kof 0.7.0 crashes lowering that shape (COMP002).
+    var slow = spawn client.unary("enois.testing.Echo/Echo", GrpcProbe.message("slow"), 5000L,
+        mapOf<String, String>())
+    try {
+        assert(gate.await(2000L, TimeUnit.SECONDS), "the slow call reached alpha")
+        var fast = client.unary("enois.testing.Echo/Echo", GrpcProbe.message("fast"), 5000L,
+            mapOf<String, String>())
+        var slowReply = await slow
+        assert(fast.ok() && GrpcProbe.decode(fast.payload()) == "fast")
+        assert(slowReply.ok() && GrpcProbe.decode(slowReply.payload()) == "slow")
+        assert(alphaHits.get() == 1, "the in-flight target keeps only its own call")
+        assert(betaHits.get() == 1, "the idle target takes the next call")
+    } finally {
+        assert(client.close())
+        assert(balancer.close())
+        assert(alpha.close())
+        assert(beta.close())
+    }
+}
+
+test "failed targets are ejected and return after the cooldown", "integration" {
+    var alpha = grpcServerPlaintext(0)
+    var beta = grpcServerPlaintext(0)
+    var alphaHits = new AtomicInteger(0)
+    var betaHits = new AtomicInteger(0)
+    alpha.handleResponse("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        alphaHits.incrementAndGet()
+        return GrpcResponse(14, "target down", new Byte[0])
+    })
+    beta.handle("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        betaHits.incrementAndGet()
+        return request
+    })
+    alpha.start()
+    beta.start()
+    var balancer = grpcLoadBalancerPlaintext(0)
+    balancer.ejectAfter(1)
+    balancer.cooldown(300)
+    balancer.target("alpha", "127.0.0.1", alpha.port(), 1)
+    balancer.target("beta", "127.0.0.1", beta.port(), 1)
+    balancer.route("enois.testing.Echo/Echo")
+    balancer.start()
+    var client = grpcPlaintext("127.0.0.1", balancer.port())
+    try {
+        var first = client.unary("enois.testing.Echo/Echo", new Byte[0], 3000L, mapOf<String, String>())
+        assert(first.code() == 14, "the failing target answers first")
+        assert(first.description() == "target down")
+        var second = client.unary("enois.testing.Echo/Echo", GrpcProbe.message("round trip"), 3000L,
+            mapOf<String, String>())
+        assert(second.ok() && GrpcProbe.decode(second.payload()) == "round trip")
+        var third = client.unary("enois.testing.Echo/Echo", GrpcProbe.message("round trip"), 3000L,
+            mapOf<String, String>())
+        assert(third.ok() && GrpcProbe.decode(third.payload()) == "round trip")
+        var mid = balancer.targets()
+        assert(!mid.get(0).healthy, "the failing target is out of rotation")
+        assert(mid.get(1).healthy)
+        assert(mid.get(0).failures == 1)
+        time.sleep(500)
+        var fourth = client.unary("enois.testing.Echo/Echo", GrpcProbe.message("round trip"), 3000L,
+            mapOf<String, String>())
+        assert(fourth.ok() && GrpcProbe.decode(fourth.payload()) == "round trip")
+        var fifth = client.unary("enois.testing.Echo/Echo", new Byte[0], 3000L, mapOf<String, String>())
+        assert(fifth.code() == 14, "the cooled down target is tried again and fails again")
+        var after = balancer.targets()
+        assert(!after.get(0).healthy, "the target is ejected again")
+        assert(after.get(0).failures == 2 && after.get(0).successes == 0)
+        assert(after.get(1).successes == 3 && after.get(1).failures == 0)
+        assert(alphaHits.get() == 2 && betaHits.get() == 3)
+    } finally {
+        assert(client.close())
+        assert(balancer.close())
+        assert(alpha.close())
+        assert(beta.close())
+    }
+}
+
+test "routing continues when every target is unhealthy", "integration" {
+    var alpha = grpcServerPlaintext(0)
+    var beta = grpcServerPlaintext(0)
+    var alphaHits = new AtomicInteger(0)
+    var betaHits = new AtomicInteger(0)
+    alpha.handleResponse("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        alphaHits.incrementAndGet()
+        return GrpcResponse(14, "alpha down", new Byte[0])
+    })
+    beta.handleResponse("enois.testing.Echo/Echo", (request: Byte[]) -> {
+        betaHits.incrementAndGet()
+        return GrpcResponse(14, "beta down", new Byte[0])
+    })
+    alpha.start()
+    beta.start()
+    var balancer = grpcLoadBalancerPlaintext(0)
+    balancer.ejectAfter(1)
+    balancer.cooldown(1000)
+    balancer.target("alpha", "127.0.0.1", alpha.port(), 1)
+    balancer.target("beta", "127.0.0.1", beta.port(), 1)
+    balancer.route("enois.testing.Echo/Echo")
+    balancer.start()
+    var client = grpcPlaintext("127.0.0.1", balancer.port())
+    try {
+        var codes = listOf(1, 2, 3, 4)
+        var attempts = 0
+        for (var round in codes) {
+            var reply = client.unary("enois.testing.Echo/Echo", new Byte[0], 3000L,
+                mapOf<String, String>())
+            assert(reply.code() == 14, "the backend status reaches the client")
+            attempts = attempts + 1
+        }
+        assert(attempts == 4)
+        assert(alphaHits.get() == 2 && betaHits.get() == 2,
+            "degraded targets still receive their schedule turn")
+        var after = balancer.targets()
+        assert(!after.get(0).healthy && !after.get(1).healthy)
+    } finally {
+        assert(client.close())
+        assert(balancer.close())
+        assert(alpha.close())
+        assert(beta.close())
+    }
+}
+
+test "active health checks eject dead targets before traffic arrives", "integration" {
+    var alpha = grpcServerPlaintext(0)
+    alpha.handle("enois.testing.Echo/Echo", (request: Byte[]) -> request)
+    alpha.start()
+    var gone = grpcServerPlaintext(0)
+    gone.start()
+    var balancer = grpcLoadBalancerPlaintext(0)
+    balancer.target("alpha", "127.0.0.1", alpha.port(), 1)
+    balancer.target("gone", "127.0.0.1", gone.port(), 1)
+    balancer.route("enois.testing.Echo/Echo")
+    // The front door binds while the dead target still holds its port, so the
+    // freed port cannot be reused by this test's own listeners.
+    balancer.start()
+    var deadPort = gone.port()
+    assert(gone.close())
+    assert(balancer.healthChecks("enois.testing.Echo/Echo", 150) == balancer)
+    try {
+        time.sleep(1200)
+        var client = grpcPlaintext("127.0.0.1", balancer.port())
+        try {
+            for (var round in listOf(1, 2, 3)) {
+                var reply = client.unary("enois.testing.Echo/Echo", GrpcProbe.message("kept"), 3000L,
+                    mapOf<String, String>())
+                assert(reply.ok() && GrpcProbe.decode(reply.payload()) == "kept")
+            }
+            var after = balancer.targets()
+            assert(after.get(0).name == "alpha" && after.get(0).healthy)
+            assert(after.get(0).successes == 3, "probes never inflate traffic successes")
+            assert(after.get(1).name == "gone" && !after.get(1).healthy)
+            assert(after.get(1).failures >= 2, "probes recorded the dead target")
+        } finally {
+            assert(client.close())
+        }
+    } finally {
+        assert(balancer.close())
+        assert(alpha.close())
+    }
+    assert(balancer.close(), "close is idempotent")
+}
+
+test "mTLS front door requires trusted client certificates", "integration" {
+    var dir = "target/test-certs"
+    var alpha = grpcServerPlaintext(0)
+    alpha.handle("enois.testing.Echo/Echo", (request: Byte[]) -> request)
+    alpha.start()
+    var balancer = grpcLoadBalancerMtls(0, dir + "/server.pem", dir + "/server.key", dir + "/ca.pem")
+    balancer.target("alpha", "127.0.0.1", alpha.port(), 1)
+    balancer.route("enois.testing.Echo/Echo")
+    balancer.start()
+    var client = grpcMtls("localhost", balancer.port(), dir + "/ca.pem", dir + "/client.pem", dir + "/client.key")
+    try {
+        var reply = client.unary("enois.testing.Echo/Echo", GrpcProbe.message("mutual"), 3000L,
+            mapOf<String, String>())
+        assert(reply.ok() && GrpcProbe.decode(reply.payload()) == "mutual")
+        var untrusted = grpcTls("localhost", balancer.port())
+        try {
+            assert(!untrusted.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        } finally {
+            assert(untrusted.close())
+        }
+    } finally {
+        assert(client.close())
+        assert(balancer.close())
+        assert(alpha.close())
+    }
+}

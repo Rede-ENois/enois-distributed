@@ -1,0 +1,218 @@
+import engine.grpc
+import engine.grpc.GrpcResponse
+import engine.grpc.testing.GrpcFixture
+
+// This is a real loopback HTTP/2 server using protobuf's generated StringValue.
+test "protobuf round trip, metadata, empty messages and channel reuse", "integration" {
+    var server = GrpcFixture.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        var text = "É Nóis — 你好"
+        var reply = client.unary("enois.testing.Echo/Echo", GrpcFixture.message(text), 3000L,
+            mapOf("x-request-id", "request-1", "authorization", "Bearer local-test"))
+        assert(reply.ok())
+        assert(GrpcFixture.decode(reply.payload()) == text)
+        assert(server.requestId() == "request-1")
+        assert(server.authorization() == "Bearer local-test")
+        var empty = client.unary("enois.testing.Echo/Echo", new Byte[0])
+        assert(empty.ok())
+        assert(empty.payload().length == 0)
+        assert(server.requestId() == "", "metadata must not leak into subsequent calls")
+        assert(server.authorization() == "")
+        assert(server.calls() == 2)
+    } finally {
+        assert(client.close())
+        server.close()
+    }
+    assert(client.close(), "close is idempotent")
+    var closed = false
+    try {
+        client.unary("enois.testing.Echo/Echo", new Byte[0])
+    } catch (String error) {
+        closed = error.startsWith("GRPC002")
+    }
+    assert(closed)
+}
+
+test "remote status, unknown method and response size limit", "integration" {
+    var server = GrpcFixture.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        var denied = client.unary("enois.testing.Echo/Denied", new Byte[0])
+        assert(!denied.ok())
+        assert(denied.code() == 7)
+        assert(denied.description() == "access denied")
+        assert(denied.payload().length == 0)
+        var missing = client.unary("enois.testing.Echo/Missing", new Byte[0])
+        assert(missing.code() == 12)
+        var large = client.unary("enois.testing.Echo/Large", new Byte[0])
+        assert(large.code() == 8)
+    } finally {
+        assert(client.close())
+        server.close()
+    }
+}
+
+test "deadline expires without application retries", "integration" {
+    var server = GrpcFixture.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        // Warm the connection so this deadline measures the handler, not startup.
+        assert(client.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        var reply = client.unary("enois.testing.Echo/Wait", new Byte[0], 300L, mapOf<String, String>())
+        assert(reply.code() == 4)
+        assert(server.calls() == 2, "deadline failure must not replay the request")
+    } finally {
+        assert(client.close())
+        server.close()
+    }
+}
+
+test "shutdown cancels an in-flight RPC", "integration" {
+    var server = GrpcFixture.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    var pending = spawn client.unary("enois.testing.Echo/Wait", new Byte[0], 10000L, mapOf<String, String>())
+    try {
+        assert(server.awaitWaiting())
+        assert(client.close())
+        var reply = await pending
+        assert(reply.code() == 1 || reply.code() == 14)
+    } finally {
+        client.close()
+        server.close()
+    }
+}
+
+test "invalid input is rejected before dispatch", "integration" {
+    var server = GrpcFixture.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        var rejected = 0
+        for (var method in listOf("", "/enois.Echo/Call", "enois.Echo", "enois.Echo/", "enois.Echo/Call/Again", "enois.Echo/Call?", "enois..Echo/Call", "enois.Echo./Call", "enois.Echo/1Call", "enois.Echo/Call.Name")) {
+            try {
+                client.unary(method, new Byte[0])
+            } catch (String error) {
+                if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+            }
+        }
+        assert(rejected == 10)
+        rejected = 0
+        for (var key in listOf("", "Authorization", "grpc-timeout", "secret-bin", "content-type", "te", "user-agent")) {
+            try {
+                client.unary("enois.testing.Echo/Echo", new Byte[0], 1000L, mapOf(key, "value"))
+            } catch (String error) {
+                if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+            }
+        }
+        assert(rejected == 7)
+        rejected = 0
+        for (var value in listOf("bad\r\nheader", "não-ascii")) {
+            try {
+                client.unary("enois.testing.Echo/Echo", new Byte[0], 1000L, mapOf("x-test", value))
+            } catch (String error) {
+                if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+            }
+        }
+        assert(rejected == 2)
+        rejected = 0
+        try {
+            client.unary("enois.testing.Echo/Echo", new Byte[0], 0L, mapOf<String, String>())
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+        try {
+            client.unary("enois.testing.Echo/Echo", GrpcFixture.oversized())
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+        assert(rejected == 2)
+        assert(server.calls() == 0)
+    } finally {
+        assert(client.close())
+        server.close()
+    }
+}
+
+test "mTLS authenticates both peers and rejects untrusted or missing identities", "integration" {
+    var dir = "target/test-certs"
+    var server = GrpcFixture.startMtls(dir)
+    var client = grpcMtls("localhost", server.port(), dir + "/ca.pem", dir + "/client.pem", dir + "/client.key")
+    try {
+        var reply = client.unary("enois.testing.Echo/Echo", GrpcFixture.message("authenticated"))
+        assert(reply.ok())
+        assert(GrpcFixture.decode(reply.payload()) == "authenticated")
+        // System roots do not trust the generated CA. No plaintext fallback.
+        var untrusted = grpcTls("localhost", server.port())
+        try {
+            assert(!untrusted.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        } finally {
+            assert(untrusted.close())
+        }
+        var anonymous = grpcTls("localhost", server.port(), dir + "/ca.pem")
+        try {
+            assert(!anonymous.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        } finally {
+            assert(anonymous.close())
+        }
+        var impostor = grpcMtls("localhost", server.port(), dir + "/ca.pem", dir + "/rogue.pem", dir + "/rogue.key")
+        try {
+            assert(!impostor.unary("enois.testing.Echo/Echo", new Byte[0]).ok())
+        } finally {
+            assert(impostor.close())
+        }
+        assert(server.calls() == 1, "rejected TLS handshakes must never reach a handler")
+    } finally {
+        assert(client.close())
+        server.close()
+    }
+}
+
+
+test "invalid connection configuration is rejected", "unit" {
+    var rejected = 0
+    for (var host in listOf("", "  ", "https://localhost", "localhost/path")) {
+        try {
+            var client = grpcPlaintext(host, 443)
+            client.close()
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+    }
+    assert(rejected == 4)
+    rejected = 0
+    for (var port in listOf(0, -1, 65536)) {
+        try {
+            var client = grpcPlaintext("localhost", port)
+            client.close()
+        } catch (String error) {
+            if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+        }
+    }
+    assert(rejected == 3)
+    rejected = 0
+    try {
+        grpcMtls("localhost", 443, "", "", "")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    try {
+        grpcTls("localhost", 443, "")
+    } catch (String error) {
+        if (error.startsWith("GRPC001")) { rejected = rejected + 1 }
+    }
+    assert(rejected == 2)
+}
+
+test "unavailable server returns a transport status", "integration" {
+    var server = GrpcFixture.start()
+    var port = server.port()
+    server.close()
+    var client = grpcPlaintext("127.0.0.1", port)
+    try {
+        var reply = client.unary("enois.testing.Echo/Echo", new Byte[0], 2000L, mapOf<String, String>())
+        assert(reply.code() == 14)
+        assert(!reply.ok())
+    } finally {
+        assert(client.close())
+    }
+}

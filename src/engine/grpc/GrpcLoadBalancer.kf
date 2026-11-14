@@ -1,0 +1,411 @@
+package engine.grpc
+
+import io.grpc.ChannelCredentials
+import io.grpc.InsecureChannelCredentials
+import io.grpc.InsecureServerCredentials
+import io.grpc.ServerCredentials
+import io.grpc.TlsChannelCredentials
+import engine.grpc.GrpcBalance
+import engine.grpc.GrpcResponse
+import engine.grpc.GrpcTargetReport
+import engine.grpc.RawGrpcServer
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kof.time
+
+// Live state of one backend target; the counters are atomics because handler
+// lambdas and the health prober mutate them from different threads.
+record GrpcTargetState(String name, String host, Int port, Int weight, GrpcClient client,
+    AtomicInteger inFlight, AtomicInteger consecutive, AtomicInteger successes,
+    AtomicInteger failures, AtomicLong ejected) { }
+
+// An application load balancer: a gRPC server that forwards each routed unary
+// call to one backend target and reflects the backend answer back on the wire.
+// Targets, routes and tuning happen before start; health tracking is passive
+// (ejection after consecutive failures, recovery after a cooldown) with an
+// optional active prober. All selection state is fixed at start; the hot path
+// only mutates atomics, so handler threads never race on collections.
+class GrpcLoadBalancer {
+    private GrpcServer server
+    private Map<String, GrpcTargetState> targets
+    private List<GrpcTargetState> ordered
+    private List<GrpcTargetState> schedule
+    private Set<String> routes
+    private AtomicInteger cursor
+    private GrpcBalance policy
+    private Int timeoutMs
+    private Int ejectAfter
+    private Int cooldownMs
+    private Bool started
+    private Bool closed
+    private AtomicBoolean probing
+    private AtomicBoolean probeStop
+
+    public constructor(Int port, ServerCredentials credentials) {
+        this.server = GrpcServer(port, credentials)
+        this.targets = mapOf<String, GrpcTargetState>()
+        this.ordered = listOf<GrpcTargetState>()
+        this.schedule = listOf<GrpcTargetState>()
+        this.routes = setOf<String>()
+        this.cursor = new AtomicInteger(0)
+        this.policy = GrpcBalance.ROUND_ROBIN
+        this.timeoutMs = 5000
+        this.ejectAfter = 2
+        this.cooldownMs = 5000
+        this.started = false
+        this.closed = false
+        this.probing = new AtomicBoolean(false)
+        this.probeStop = new AtomicBoolean(false)
+    }
+
+    // Adds a plaintext target before start. The client constructor validates
+    // host and port; channels are created eagerly but connect on first use.
+    GrpcLoadBalancer target(String name, String host, Int port, Int weight) {
+        return this.addTarget(name, host, port, weight, InsecureChannelCredentials.create())
+    }
+
+    // Adds a TLS target verified with the system trust roots.
+    GrpcLoadBalancer targetTls(String name, String host, Int port, Int weight) {
+        return this.addTarget(name, host, port, weight, TlsChannelCredentials.create())
+    }
+
+    // Adds a TLS target verified with an explicit PEM trust bundle.
+    GrpcLoadBalancer targetTls(String name, String host, Int port, Int weight, String trustPem) {
+        if (trustPem.length == 0) {
+            throw "GRPC001: provide a trust bundle for the target"
+        }
+        var builder = TlsChannelCredentials.newBuilder()
+        builder.trustManager(new File(trustPem))
+        return this.addTarget(name, host, port, weight, builder.build())
+    }
+
+    // Adds an mTLS target: PEM trust bundle, client certificate chain and
+    // unencrypted PKCS#8 private key.
+    GrpcLoadBalancer targetMtls(String name, String host, Int port, Int weight,
+        String trustPem, String certificatePem, String keyPem) {
+        if (trustPem.length == 0 || certificatePem.length == 0 || keyPem.length == 0) {
+            throw "GRPC001: mTLS targets require trust, client certificate and private key files"
+        }
+        var builder = TlsChannelCredentials.newBuilder()
+        builder.trustManager(new File(trustPem))
+        builder.keyManager(new File(certificatePem), new File(keyPem))
+        return this.addTarget(name, host, port, weight, builder.build())
+    }
+
+    private GrpcLoadBalancer addTarget(String name, String host, Int port, Int weight,
+        ChannelCredentials credentials) {
+        if (this.closed) {
+            throw "GRPC002: load balancer is closed"
+        }
+        if (this.started) {
+            throw "GRPC002: load balancer is running; add targets before start"
+        }
+        if (name.length == 0) {
+            throw "GRPC001: target needs a name"
+        }
+        if (this.targets.containsKey(name)) {
+            throw "GRPC001: target already registered with this name"
+        }
+        if (weight < 1) {
+            throw "GRPC001: target weight must be at least 1"
+        }
+        var client = GrpcClient(host, port, credentials)
+        var state = GrpcTargetState(name, host, port, weight, client,
+            new AtomicInteger(0), new AtomicInteger(0), new AtomicInteger(0),
+            new AtomicInteger(0), new AtomicLong(0L))
+        this.targets.put(name, state)
+        this.ordered.add(state)
+        return this
+    }
+
+    // Registers a method the balancer forwards to its targets. The server
+    // adapter validates the method name and applies the numeric status of the
+    // backend answer on the wire.
+    GrpcLoadBalancer route(String method) {
+        if (this.closed) {
+            throw "GRPC002: load balancer is closed"
+        }
+        if (this.started) {
+            throw "GRPC002: load balancer is running; add routes before start"
+        }
+        if (this.routes.contains(method)) {
+            throw "GRPC001: route already registered for this method"
+        }
+        this.server.handleResponse(method, (request: Byte[]) -> this.forward(method, request))
+        this.routes.add(method)
+        return this
+    }
+
+    // Selects the balancing policy; round robin is the default.
+    GrpcLoadBalancer balance(GrpcBalance policy) {
+        this.requireConfigurable()
+        this.policy = policy
+        return this
+    }
+
+    // Deadline applied to every forwarded call, in milliseconds. The handler
+    // face carries no inbound deadline, so this replaces the client's own one.
+    GrpcLoadBalancer timeout(Int timeoutMs) {
+        this.requireConfigurable()
+        if (timeoutMs < 1) {
+            throw "GRPC001: forwarding deadline must be positive (milliseconds)"
+        }
+        this.timeoutMs = timeoutMs
+        return this
+    }
+
+    // Consecutive health-relevant failures that eject a target.
+    GrpcLoadBalancer ejectAfter(Int consecutiveFailures) {
+        this.requireConfigurable()
+        if (consecutiveFailures < 1) {
+            throw "GRPC001: ejection needs at least one consecutive failure"
+        }
+        this.ejectAfter = consecutiveFailures
+        return this
+    }
+
+    // How long an ejected target stays out of rotation, in milliseconds.
+    GrpcLoadBalancer cooldown(Int cooldownMs) {
+        this.requireConfigurable()
+        if (cooldownMs < 0) {
+            throw "GRPC001: cooldown must not be negative (milliseconds)"
+        }
+        this.cooldownMs = cooldownMs
+        return this
+    }
+
+    private void requireConfigurable() {
+        if (this.closed) {
+            throw "GRPC002: load balancer is closed"
+        }
+        if (this.started) {
+            throw "GRPC002: load balancer is running; configure before start"
+        }
+    }
+
+    // Builds the weighted schedule, fixes the selection state, binds the port.
+    // Java bind or credential failures propagate as Java exceptions.
+    void start() {
+        if (this.closed) {
+            throw "GRPC002: load balancer is closed"
+        }
+        if (this.started) {
+            throw "GRPC002: load balancer is already running"
+        }
+        if (this.ordered.size() == 0) {
+            throw "GRPC002: add at least one target before start"
+        }
+        if (this.routes.size() == 0) {
+            throw "GRPC002: add at least one route before start"
+        }
+        var schedule = listOf<GrpcTargetState>()
+        for (var target in this.ordered) {
+            var copies = 0
+            while (copies < target.weight) {
+                schedule.add(target)
+                copies = copies + 1
+            }
+        }
+        this.schedule = schedule
+        this.server.start()
+        this.started = true
+    }
+
+    // Starts a background prober that calls the method with an empty payload
+    // against every target each interval and records the result as health.
+    // The probe deadline equals the interval. Only one prober runs at a time.
+    GrpcLoadBalancer healthChecks(String method, Int intervalMs) {
+        if (this.closed) {
+            throw "GRPC002: load balancer is closed"
+        }
+        if (!this.started) {
+            throw "GRPC002: start the load balancer before enabling health checks"
+        }
+        validateGrpcMethod(method)
+        if (intervalMs < 100) {
+            throw "GRPC001: health check interval must be at least 100 milliseconds"
+        }
+        if (!this.probing.compareAndSet(false, true)) {
+            throw "GRPC002: health checks are already running"
+        }
+        this.probeStop.set(false)
+        spawn this.probeLoop(method, intervalMs)
+        return this
+    }
+
+    // Runs on a spawned task; probeStop is the cooperative shutdown flag.
+    public void probeLoop(String method, Int intervalMs) {
+        while (!this.probeStop.get()) {
+            time.sleep(intervalMs)
+            if (this.probeStop.get()) {
+                return
+            }
+            for (var target in this.ordered) {
+                if (this.probeStop.get()) {
+                    return
+                }
+                var reply = target.client.unary(method, new Byte[0], intervalMs as Long,
+                    mapOf<String, String>())
+                this.observeProbe(target, reply.code)
+            }
+        }
+    }
+
+    // The route adapter calls this; it must stay public because Kof lambdas
+    // cannot reach private members of the captured object.
+    public GrpcResponse forward(String method, Byte[] request) {
+        var target = this.pick()
+        target.inFlight.incrementAndGet()
+        var reply = GrpcResponse(14, "call did not complete", new Byte[0])
+        try {
+            reply = target.client.unary(method, request, this.timeoutMs as Long,
+                mapOf<String, String>())
+            this.observe(target, reply.code)
+        } finally {
+            target.inFlight.decrementAndGet()
+        }
+        return reply
+    }
+
+    private GrpcTargetState pick() {
+        var now = time.now()
+        if (this.policy == GrpcBalance.LEAST_INFLIGHT) {
+            return this.pickLeastInflight(now)
+        }
+        return this.pickRoundRobin(now)
+    }
+
+    // Walks the weighted schedule from the cursor; ejected targets are skipped
+    // until the cooldown ends. When every target is out, the schedule position
+    // is used anyway: trying a degraded target beats failing closed.
+    private GrpcTargetState pickRoundRobin(Long now) {
+        var size = this.schedule.size()
+        var start = this.cursor.getAndIncrement()
+        var fallback = this.schedule.get(start % size)
+        var attempt = 0
+        while (attempt < size) {
+            var candidate = this.schedule.get((start + attempt) % size)
+            if (candidate.ejected.get() <= now) {
+                return candidate
+            }
+            attempt = attempt + 1
+        }
+        return fallback
+    }
+
+    // Prefers the target with fewer forwarded calls in flight; healthy targets
+    // always win over ejected ones, and ties stay with the earliest target.
+    private GrpcTargetState pickLeastInflight(Long now) {
+        var best = this.ordered.get(0)
+        var bestHealthy = best.ejected.get() <= now
+        var index = 1
+        while (index < this.ordered.size()) {
+            var candidate = this.ordered.get(index)
+            var healthy = candidate.ejected.get() <= now
+            var better = false
+            if (healthy && !bestHealthy) {
+                better = true
+            } else if (healthy == bestHealthy && candidate.inFlight.get() < best.inFlight.get()) {
+                better = true
+            }
+            if (better) {
+                best = candidate
+                bestHealthy = healthy
+            }
+            index = index + 1
+        }
+        return best
+    }
+
+    // The codes a live backend produces when it cannot serve. Application
+    // rejections (validation, auth, missing method) prove the target answers
+    // and never count against health.
+    private Bool healthFailure(Int code) {
+        return code == 2 || code == 4 || code == 8 || code == 13 || code == 14 || code == 15
+    }
+
+    private void observe(GrpcTargetState target, Int code) {
+        if (code == 0) {
+            target.successes.incrementAndGet()
+            target.consecutive.set(0)
+            target.ejected.set(0L)
+            return
+        }
+        this.markFailure(target)
+    }
+
+    // Probes track health only; they never inflate the traffic successes.
+    private void observeProbe(GrpcTargetState target, Int code) {
+        if (code == 0) {
+            target.consecutive.set(0)
+            target.ejected.set(0L)
+            return
+        }
+        this.markFailure(target)
+    }
+
+    private void markFailure(GrpcTargetState target) {
+        target.failures.incrementAndGet()
+        var streak = target.consecutive.incrementAndGet()
+        if (streak >= this.ejectAfter) {
+            target.ejected.set(time.now() + (this.cooldownMs as Long))
+            target.consecutive.set(0)
+        }
+    }
+
+    // One report per target, in registration order.
+    List<GrpcTargetReport> targets() {
+        var now = time.now()
+        var reports = listOf<GrpcTargetReport>()
+        for (var target in this.ordered) {
+            reports.add(GrpcTargetReport(target.name, target.host, target.port, target.weight,
+                target.ejected.get() <= now, target.inFlight.get(), target.successes.get(),
+                target.failures.get()))
+        }
+        return reports
+    }
+
+    // The configured port before start; the bound port afterwards.
+    Int port() {
+        return this.server.port()
+    }
+
+    // Stops the prober, cancels in-flight calls and closes every target
+    // channel. Safe to repeat.
+    Bool close() {
+        this.probeStop.set(true)
+        this.closed = true
+        var released = this.server.close()
+        for (var target in this.ordered) {
+            target.client.close()
+        }
+        return released
+    }
+}
+
+// Explicit opt-in for local development and tests.
+GrpcLoadBalancer grpcLoadBalancerPlaintext(Int port) {
+    return GrpcLoadBalancer(port, InsecureServerCredentials.create())
+}
+
+// Front door authentication with a PEM certificate chain and unencrypted key.
+GrpcLoadBalancer grpcLoadBalancerTls(Int port, String certificatePem, String keyPem) {
+    if (certificatePem.length == 0 || keyPem.length == 0) {
+        throw "GRPC001: TLS requires a certificate chain and a private key"
+    }
+    var builder = TlsServerCredentials.newBuilder()
+    builder.keyManager(new File(certificatePem), new File(keyPem))
+    return GrpcLoadBalancer(port, builder.build())
+}
+
+// Front door identity plus mandatory client certificates signed by the trust
+// bundle.
+GrpcLoadBalancer grpcLoadBalancerMtls(Int port, String certificatePem, String keyPem,
+    String trustPem) {
+    if (certificatePem.length == 0 || keyPem.length == 0 || trustPem.length == 0) {
+        throw "GRPC001: mTLS requires a certificate chain, a private key and a trust bundle"
+    }
+    return GrpcLoadBalancer(port, RawGrpcServer.mtls(certificatePem, keyPem, trustPem))
+}

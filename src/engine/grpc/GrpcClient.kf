@@ -1,0 +1,184 @@
+package engine.grpc
+
+import io.grpc.CallOptions
+import io.grpc.ChannelCredentials
+import io.grpc.ClientInterceptors
+import io.grpc.Grpc
+import io.grpc.InsecureChannelCredentials
+import io.grpc.ManagedChannel
+import io.grpc.Metadata
+import io.grpc.TlsChannelCredentials
+import engine.grpc.GrpcResponse
+import engine.grpc.RawGrpc
+import io.grpc.stub.ClientCalls
+import io.grpc.stub.MetadataUtils
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+class GrpcClient {
+    private ManagedChannel channel
+
+    public constructor(String host, Int port, ChannelCredentials credentials) {
+        if (host.trim().length == 0 || host.contains("/") || host.contains("://")) {
+            throw "GRPC001: provide a host name or IP address without a URL scheme or path"
+        }
+        if (port < 1 || port > 65535) {
+            throw "GRPC001: port must be between 1 and 65535"
+        }
+        var builder = Grpc.newChannelBuilderForAddress(host, port, credentials)
+        // Retrying a mutating RPC needs an application idempotency contract.
+        builder.disableRetry()
+        builder.maxInboundMessageSize(4194304)
+        this.channel = builder.build()
+    }
+
+    GrpcResponse unary(String method, Byte[] payload) {
+        return this.unary(method, payload, 5000L, mapOf<String, String>())
+    }
+
+    GrpcResponse unary(String method, Byte[] payload, Long timeoutMs, Map<String, String> headers) {
+        if (channel.isShutdown()) {
+            throw "GRPC002: client is closed"
+        }
+        validateGrpcMethod(method)
+        if (timeoutMs <= 0L) {
+            throw "GRPC001: deadline must be positive (milliseconds)"
+        }
+        if (payload.length > 4194304) {
+            throw "GRPC001: request exceeds the 4 MiB message limit"
+        }
+        var metadata = new Metadata()
+        for (var name in headers.keys()) {
+            var value = headers.get(name)
+            if (value == null) {
+                throw "GRPC001: header value is absent"
+            }
+            validateGrpcHeader(name, value)
+            metadata.put(RawGrpc.headerKey(name), value)
+        }
+        var decorated = ClientInterceptors.intercept(channel, MetadataUtils.newAttachHeadersInterceptor(metadata))
+        var options = CallOptions.DEFAULT.withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS)
+        try {
+            var reply = ClientCalls.blockingUnaryCall(decorated, RawGrpc.unaryMethod(method), options, payload as Object)
+            return GrpcResponse(0, "", reply as Byte[])
+        } catch (String failure) {
+            return grpcFailure(failure)
+        }
+    }
+
+    // Cancels in-flight calls. Safe to repeat; waits at most two seconds for release.
+    Bool close() {
+        channel.shutdownNow()
+        try {
+            return channel.awaitTermination(2000L, TimeUnit.MILLISECONDS)
+        } catch (String interrupted) {
+            return false
+        }
+    }
+}
+
+// The numeric gRPC status codes are fixed by the wire contract; only OK (0)
+// can never arrive as a failure.
+Map<String, Int> grpcStatusCodes() {
+    return mapOf("CANCELLED", 1, "UNKNOWN", 2, "INVALID_ARGUMENT", 3, "DEADLINE_EXCEEDED", 4,
+        "NOT_FOUND", 5, "ALREADY_EXISTS", 6, "PERMISSION_DENIED", 7, "RESOURCE_EXHAUSTED", 8,
+        "ABORTED", 10, "OUT_OF_RANGE", 11, "UNIMPLEMENTED", 12, "INTERNAL", 13, "UNAVAILABLE", 14,
+        "DATA_LOSS", 15, "UNAUTHENTICATED", 16)
+}
+
+// A gRPC failure arrives as the exception message "NAME: description" or
+// "NAME"; anything else is UNKNOWN (2) with the whole text, the same mapping
+// gRPC itself applies to non-status failures.
+GrpcResponse grpcFailure(String failure) {
+    var name = failure
+    var description = failure
+    var separator = failure.indexOf(": ")
+    if (separator > 0) {
+        name = failure.substring(0, separator)
+        description = failure.substring(separator + 2)
+    }
+    var mapped = grpcStatusCodes().get(name)
+    if (mapped == null) {
+        return GrpcResponse(2, failure, new Byte[0])
+    }
+    if (separator <= 0) {
+        description = ""
+    }
+    return GrpcResponse(mapped, description, new Byte[0])
+}
+
+// Server authentication using the system trust roots.
+GrpcClient grpcTls(String host, Int port) {
+    return GrpcClient(host, port, TlsChannelCredentials.create())
+}
+
+// Server authentication with an explicit PEM trust bundle (no client identity).
+GrpcClient grpcTls(String host, Int port, String trustPem) {
+    if (trustPem.length == 0) {
+        throw "GRPC001: provide a server trust bundle"
+    }
+    var builder = TlsChannelCredentials.newBuilder()
+    builder.trustManager(new File(trustPem))
+    return GrpcClient(host, port, builder.build())
+}
+
+// PEM trust bundle, client certificate chain and unencrypted PKCS#8 private key.
+GrpcClient grpcMtls(String host, Int port, String trustPem, String certificatePem, String keyPem) {
+    if (trustPem.length == 0 || certificatePem.length == 0 || keyPem.length == 0) {
+        throw "GRPC001: mTLS requires trust, client certificate and private key files"
+    }
+    var builder = TlsChannelCredentials.newBuilder()
+    builder.trustManager(new File(trustPem))
+    builder.keyManager(new File(certificatePem), new File(keyPem))
+    return GrpcClient(host, port, builder.build())
+}
+
+// Explicit opt-in for local development and tests.
+GrpcClient grpcPlaintext(String host, Int port) {
+    return GrpcClient(host, port, InsecureChannelCredentials.create())
+}
+
+void validateGrpcMethod(String method) {
+    var slash = method.indexOf("/")
+    if (slash <= 0 || slash == method.length - 1 || method.indexOf("/", slash + 1) >= 0) {
+        throw "GRPC001: method must be package.Service/Method without a leading slash"
+    }
+    var startsIdentifier = true
+    for (var i = 0; i < method.length; i++) {
+        var c = method.charAt(i)
+        var letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if (startsIdentifier) {
+            if (!letter) {
+                throw "GRPC001: service and method must use protobuf identifiers"
+            }
+            startsIdentifier = false
+        } else if (c == '/' || (c == '.' && i < slash)) {
+            startsIdentifier = true
+        } else if (!(letter || (c >= '0' && c <= '9'))) {
+            throw "GRPC001: invalid character in method name"
+        }
+    }
+    if (startsIdentifier) {
+        throw "GRPC001: service and method must use protobuf identifiers"
+    }
+}
+
+void validateGrpcHeader(String name, String value) {
+    if (name.length == 0 || name.endsWith("-bin") || name.startsWith("grpc-") ||
+        name == "content-type" || name == "te" || name == "user-agent") {
+        throw "GRPC001: header must be an application ASCII metadata key"
+    }
+    for (var i = 0; i < name.length; i++) {
+        var c = name.charAt(i)
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_' || c == '.')) {
+            throw "GRPC001: header keys must use lowercase ASCII letters, digits, dot, dash or underscore"
+        }
+    }
+    for (var i = 0; i < value.length; i++) {
+        var c = value.charAt(i) as Int
+        if (c < 32 || c > 126) {
+            throw "GRPC001: header values must use printable ASCII"
+        }
+    }
+}
