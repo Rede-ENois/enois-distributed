@@ -1,0 +1,123 @@
+import box
+import box.Box
+import box.Endpoint
+import box.EtcdService
+import box.ProtoCodec
+import box.testing.EtcdFixture
+import box.testing.BoxProbe
+import engine.grpc
+import kof.time
+
+test "etcd polling verifies writes and serves changing values including missing and empty", "integration" {
+    var fixture = EtcdFixture.start()
+    var etcd = EtcdService(grpcPlaintext("127.0.0.1", fixture.port()), "test-box", "/config", 1000L)
+    try {
+        assert(!ProtoCodec.healthy(etcd.health()))
+        etcd.poll()
+        var initial = ProtoCodec.healthMessage(etcd.health())
+        assert(initial.getHealthy())
+        assert(!initial.getFound())
+        assert(initial.getNodeId() == "test-box")
+        assert(initial.getHeartbeatKey() == "/enois/boxes/test-box/heartbeat")
+        assert(initial.getLastSuccessUnixMs() > 0L)
+        assert(fixture.get(initial.getHeartbeatKey()).length > 0)
+
+        fixture.set("/config", "É Nóis — 你好")
+        etcd.poll()
+        var changed = ProtoCodec.healthMessage(etcd.health())
+        assert(changed.getFound())
+        assert(changed.getValue() == "É Nóis — 你好")
+        fixture.set("/config", "")
+        etcd.poll()
+        assert(ProtoCodec.healthMessage(etcd.health()).getFound())
+        fixture.delete("/config")
+        etcd.poll()
+        assert(!ProtoCodec.healthMessage(etcd.health()).getFound())
+        assert(fixture.writes() == 4)
+    } finally {
+        etcd.close()
+        fixture.close()
+    }
+}
+
+test "etcd read and write failures and incorrect readback mark snapshots unhealthy and recover", "integration" {
+    var fixture = EtcdFixture.start()
+    var etcd = EtcdService(grpcPlaintext("127.0.0.1", fixture.port()), "failures", "/config", 1000L)
+    try {
+        fixture.set("/config", "last known")
+        etcd.poll()
+        var success = ProtoCodec.healthMessage(etcd.health()).getLastSuccessUnixMs()
+        fixture.failPut(true)
+        etcd.poll()
+        var failed = ProtoCodec.healthMessage(etcd.health())
+        assert(!failed.getHealthy())
+        assert(failed.getError().contains("Put failed"))
+        assert(failed.getLastSuccessUnixMs() == success)
+        assert(failed.getValue() == "last known")
+        fixture.failPut(false)
+        fixture.failRange(true)
+        etcd.poll()
+        assert(!ProtoCodec.healthy(etcd.health()))
+        assert(ProtoCodec.healthMessage(etcd.health()).getError().contains("Range failed"))
+        fixture.failRange(false)
+        fixture.corruptHeartbeat(true)
+        etcd.poll()
+        assert(!ProtoCodec.healthy(etcd.health()))
+        fixture.corruptHeartbeat(false)
+        etcd.poll()
+        assert(ProtoCodec.healthy(etcd.health()))
+        assert(ProtoCodec.healthMessage(etcd.health()).getError() == "")
+    } finally {
+        etcd.close()
+        fixture.close()
+    }
+}
+
+test "box orchestrates polling and all three APIs through the load balancer", "integration" {
+    var fixture = EtcdFixture.start()
+    fixture.failPut(true)
+    var etcd = EtcdService(grpcPlaintext("127.0.0.1", fixture.port()), "api-test", "/config", 500L)
+    var box = Box(etcd, 0, 0, 100)
+    box.start()
+    var probe = new BoxProbe(box.port())
+    // Kof 0.7.0 cannot lower spawn inside try/finally (see AGENTS.md).
+    spawn box.run()
+    try {
+        assert(box.port() != box.backendPort())
+        assert(!probe.health().getHealthy())
+        assert(probe.configure(), "configure always returns OK even while etcd is unavailable")
+        assert(probe.register(), "register always returns OK even while etcd is unavailable")
+        fixture.set("/config", "live value")
+        fixture.failPut(false)
+        assert(probe.awaitValue("live value", true), "polling recovers and exposes etcd values")
+        fixture.set("/config", "updated")
+        assert(probe.awaitValue("updated", true))
+        fixture.delete("/config")
+        assert(probe.awaitValue("", false))
+        box.close()
+        time.sleep(200)
+        var writes = fixture.writes()
+        time.sleep(200)
+        assert(fixture.writes() == writes, "shutdown stops polling")
+    } finally {
+        probe.close()
+        box.close()
+        fixture.close()
+    }
+    box.close()
+}
+
+test "endpoint URLs reject invalid and discarded components" {
+    var address = new Endpoint("http://127.0.0.1:2379")
+    assert(address.host() == "127.0.0.1")
+    assert(address.port() == 2379)
+    assert(!address.tls())
+    assert(new Endpoint("https://localhost:2379/").tls())
+    for (var invalid in listOf("localhost:2379", "ftp://localhost:2379", "http://localhost",
+        "http://localhost:0", "http://localhost:65536", "http://localhost:2379/path",
+        "http://user@localhost:2379", "http://localhost:2379?x=1", "http://localhost:2379#fragment")) {
+        var rejected = false
+        try { var ignored = new Endpoint(invalid) } catch (String error) { rejected = true }
+        assert(rejected, "invalid endpoint must be rejected")
+    }
+}

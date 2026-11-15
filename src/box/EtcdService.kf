@@ -1,0 +1,86 @@
+package box
+
+import engine.grpc.GrpcClient
+import box.ProtoCodec
+import java.util.concurrent.atomic.AtomicReference
+import kof.time
+
+// Only the orchestration loop mutates poll state. API threads read one immutable,
+// encoded snapshot through an atomic reference, so fields cannot tear across polls.
+class EtcdService {
+    private GrpcClient client
+    private String nodeId
+    private String key
+    private String heartbeatKey
+    private Long timeoutMs
+    private AtomicReference snapshot
+    private String value
+    private Bool found
+    private Long lastSuccess
+
+    public constructor(GrpcClient client, String nodeId, String key, Long timeoutMs) {
+        if (nodeId.trim().length == 0 || nodeId.contains("/") || key.length == 0 || timeoutMs <= 0L) {
+            throw "BOX001: provide a node ID without slashes, a nonempty etcd key and a positive timeout"
+        }
+        this.client = client
+        this.nodeId = nodeId
+        this.key = key
+        this.heartbeatKey = "/enois/boxes/" + nodeId + "/heartbeat"
+        if (key == this.heartbeatKey) {
+            throw "BOX001: configuration key must differ from the heartbeat key"
+        }
+        this.timeoutMs = timeoutMs
+        this.value = ""
+        this.found = false
+        this.lastSuccess = 0L
+        this.snapshot = new AtomicReference(ProtoCodec.health(false, nodeId, key, false,
+            "", this.heartbeatKey, 0L, "etcd has not been polled") as Object)
+    }
+
+    // Uses the existing raw gRPC client against etcd's native v3 unary API.
+    void poll() {
+        try {
+            var heartbeat = "" + time.now()
+            var put = this.client.unary("etcdserverpb.KV/Put",
+                ProtoCodec.put(this.heartbeatKey, heartbeat), this.timeoutMs, mapOf<String, String>())
+            if (!put.ok()) {
+                throw "etcd Put failed: " + put.code + " " + put.description
+            }
+            ProtoCodec.checkPut(put.payload)
+            var readback = this.read(this.heartbeatKey)
+            if (!ProtoCodec.found(readback) || ProtoCodec.value(readback) != heartbeat) {
+                throw "etcd heartbeat readback did not match the write"
+            }
+            var configuration = this.read(this.key)
+            this.value = ProtoCodec.value(configuration)
+            this.found = ProtoCodec.found(configuration)
+            this.lastSuccess = time.now()
+            this.publish(true, "")
+        } catch (String error) {
+            this.publish(false, error)
+            println("etcd poll failed: " + error)
+        }
+    }
+
+    private Byte[] read(String key) {
+        var reply = this.client.unary("etcdserverpb.KV/Range", ProtoCodec.range(key),
+            this.timeoutMs, mapOf<String, String>())
+        if (!reply.ok()) {
+            throw "etcd Range failed: " + reply.code + " " + reply.description
+        }
+        return reply.payload
+    }
+
+    private void publish(Bool healthy, String error) {
+        this.snapshot.set(ProtoCodec.health(healthy, this.nodeId, this.key, this.found,
+            this.value, this.heartbeatKey, this.lastSuccess, error) as Object)
+    }
+
+    Byte[] health() {
+        return this.snapshot.get() as Byte[]
+    }
+
+    void close() {
+        this.client.close()
+    }
+}

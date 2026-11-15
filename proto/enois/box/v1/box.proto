@@ -1,0 +1,27 @@
+syntax = "proto3";
+package enois.box.v1;
+option java_package = "box.protocol";
+option java_multiple_files = true;
+
+service Box {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc Configure(ConfigureRequest) returns (OperationResponse);
+  rpc Register(RegisterRequest) returns (OperationResponse);
+}
+
+message HealthRequest {}
+message HealthResponse {
+  // True after the latest etcd heartbeat write/read and configuration read succeed.
+  bool healthy = 1;
+  string node_id = 2;
+  string key = 3;
+  bool found = 4;
+  string value = 5;
+  string heartbeat_key = 6;
+  int64 last_success_unix_ms = 7;
+  string error = 8;
+}
+// Milestone 1 placeholders: no persistence or registration side effects.
+message ConfigureRequest { string key = 1; string value = 2; }
+message RegisterRequest { string node_id = 1; string address = 2; }
+message OperationResponse { bool ok = 1; }

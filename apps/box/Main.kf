@@ -1,0 +1,34 @@
+import box
+import box.Box
+import box.BoxShutdown
+import box.EtcdService
+import box.Environment
+import java.lang.Runtime
+import java.lang.Runnable
+import java.lang.Thread
+
+main() {
+    // Validate configuration before allocating transport resources.
+    var backendPort = Environment.number("BOX_BACKEND_PORT", 50052, 0, 65535)
+    var publicPort = Environment.number("BOX_PORT", 50051, 0, 65535)
+    var intervalMs = Environment.number("BOX_POLL_INTERVAL_MS", 2000, 100, 3600000)
+    var timeoutMs = Environment.number("ETCD_TIMEOUT_MS", 1000, 1, 60000)
+    var client = boxConnection(Environment.text("ETCD_ENDPOINT", "http://127.0.0.1:2379"),
+        Environment.text("ETCD_CA_PEM", ""))
+    try {
+        var etcd = EtcdService(client, Environment.text("BOX_NODE_ID", "box-1"),
+            Environment.text("BOX_ETCD_KEY", "/enois/config/message"), timeoutMs as Long)
+        var box = Box(etcd, backendPort, publicPort, intervalMs)
+        try {
+            box.start()
+            var hook = new Thread(BoxShutdown(box) as Runnable)
+            Runtime.getRuntime().addShutdownHook(hook)
+            println("Box API listening on " + box.port() + " (backend " + box.backendPort() + ")")
+            box.run()
+        } finally {
+            box.close()
+        }
+    } finally {
+        client.close()
+    }
+}

@@ -2,6 +2,18 @@
 
 É Nóis Distributed System.
 
+Milestone 1 adds the Linux **box** application: an etcd polling service and a
+gRPC API behind the existing load balancer, plus a separate **box-client**.
+See [the box guide](docs/box.md) for startup, configuration, API examples, and
+end-to-end verification against etcd.
+
+```sh
+./scripts/build.sh
+ETCD_ENDPOINT=http://127.0.0.1:2379 ./scripts/box
+# In another terminal:
+./scripts/box-client health
+```
+
 The first component is a Kof **JVM unary gRPC client and server** in
 [`src/engine/grpc`](src/engine/grpc). Both accept serialized protobuf messages,
 so they interoperate with existing services without inventing a control-plane

@@ -22,11 +22,15 @@ probe falsifies one, update this file.
 
 ## Module and file rules
 
-- A module is a source directory: all `.kf` files in one directory share a
-  module, and the module may contain exactly one `main()` (PKG002 otherwise).
+- A module is the source root passed to the compiler: recursively collected
+  `.kf` files share a module, and it may contain exactly one `main()` (PKG002 otherwise).
   Building a single file compiles the whole containing directory. Library
   packages (`src/engine/grpc`) therefore have no `main()`; only the app entry
   point does.
+- Separate executables live in `apps/box` and `apps/client`, outside the
+  shared `src` root. `scripts/CompileApps.java` compiles each with `src` as a
+  dependency source root; each entry point has no package (its own module root)
+  and emits `Default.Main` into its own `target/box` or `target/client` directory.
 - Top-level functions of the same package resolve across files without
   imports (shared `validateGrpcMethod` lives in `GrpcClient.kf`, used by
   `GrpcServer.kf` too). Cross-file *types* of the same package are imported
@@ -101,6 +105,10 @@ probe falsifies one, update this file.
   `grpcFailure()`/`grpcStatusCodes()` in Kof).
 - Static fields on imported Java classes work (`CallOptions.DEFAULT`,
   `Status.UNKNOWN`, `Status.fromCodeValue(...)`).
+- Java constructor arguments using a Kof implementation need an explicit cast
+  to the interface (`new Thread(BoxShutdown(box) as Runnable)`); without it,
+  Kof emits a nonexistent constructor taking the concrete Kof class and raises
+  `NoSuchMethodError` at runtime.
 - Wildcard-typed Java builders (e.g. `ServerBuilder<?>`): assigning the
   builder to a `var` and calling further setters as statements is the safe,
   proven form; method chains are fine only where a concrete return type is

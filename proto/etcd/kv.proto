@@ -1,0 +1,18 @@
+syntax = "proto3";
+package etcdserverpb;
+option java_package = "box.etcd.protocol";
+option java_multiple_files = true;
+
+// Minimal wire-compatible subset, not the complete etcd API. Field numbers from:
+// https://github.com/etcd-io/etcd/blob/v3.6.5/api/etcdserverpb/rpc.proto
+// https://github.com/etcd-io/etcd/blob/v3.6.5/api/mvccpb/kv.proto
+// Omitted fields remain at their proto3 defaults; unknown response fields are preserved.
+service KV {
+  rpc Range(RangeRequest) returns (RangeResponse);
+  rpc Put(PutRequest) returns (PutResponse);
+}
+message RangeRequest { bytes key = 1; }
+message RangeResponse { repeated KeyValue kvs = 2; }
+message KeyValue { bytes key = 1; bytes value = 5; }
+message PutRequest { bytes key = 1; bytes value = 2; }
+message PutResponse {}

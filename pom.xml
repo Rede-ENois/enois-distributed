@@ -7,8 +7,13 @@
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <grpc.version>1.85.1</grpc.version>
+    <protobuf.version>3.25.9</protobuf.version>
+    <protoc.platform>linux-x86_64</protoc.platform>
   </properties>
   <dependencies>
+    <dependency>
+      <groupId>com.google.protobuf</groupId><artifactId>protobuf-java</artifactId><version>${protobuf.version}</version>
+    </dependency>
     <dependency>
       <groupId>io.grpc</groupId><artifactId>grpc-netty-shaded</artifactId><version>${grpc.version}</version>
     </dependency>
@@ -23,6 +28,14 @@
     <sourceDirectory>src/interop</sourceDirectory>
     <testSourceDirectory>tests/interop</testSourceDirectory>
     <plugins>
+      <plugin>
+        <groupId>org.xolstice.maven.plugins</groupId><artifactId>protobuf-maven-plugin</artifactId><version>0.6.1</version>
+        <configuration>
+          <protoSourceRoot>${project.basedir}/proto</protoSourceRoot>
+          <protocArtifact>com.google.protobuf:protoc:${protobuf.version}:exe:${protoc.platform}</protocArtifact>
+        </configuration>
+        <executions><execution><goals><goal>compile</goal></goals></execution></executions>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.14.1</version>
       </plugin>

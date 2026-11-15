@@ -1,0 +1,10 @@
+package box
+
+import box.Box
+import java.lang.Runnable
+
+class BoxShutdown implements Runnable {
+    private Box box
+    public constructor(Box box) { this.box = box }
+    public void run() { this.box.close() }
+}

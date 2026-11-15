@@ -7,16 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 "${MVN:-mvn}" -B -q test-compile dependency:build-classpath \
     -Dmdep.includeScope=test -Dmdep.outputFile=target/test-classpath.txt
 
-# Official Kof installations put lib/kof.jar beside bin/kof. Override for dev builds.
-kof_launcher=$(readlink -f "$(command -v "${KOF:-kof}")")
-kof_root=${KOF_ROOT:-$(dirname "$(dirname "$kof_launcher")")}
-kof_jar="$kof_root/lib/kof.jar"
-if [[ ! -f "$kof_jar" ]]; then
-    printf 'Cannot find lib/kof.jar; set KOF_ROOT to your Kof installation.\n' >&2
-    exit 1
-fi
-java_cmd=java
-if [[ -x "$kof_root/jdk/bin/java" ]]; then java_cmd="$kof_root/jdk/bin/java"; fi
+source scripts/runtime.sh
 classpath="target/classes:target/test-classes:$(cat target/test-classpath.txt)"
 rm -rf target/kof-tests
 "$java_cmd" -cp "$kof_jar" scripts/CompileTests.java "$classpath"

@@ -1,0 +1,19 @@
+package box
+
+import engine.grpc
+import engine.grpc.GrpcClient
+import box.Endpoint
+
+GrpcClient boxConnection(String endpoint, String trustPem) {
+    var address = new Endpoint(endpoint)
+    if (address.tls()) {
+        if (trustPem.length > 0) {
+            return grpcTls(address.host(), address.port(), trustPem)
+        }
+        return grpcTls(address.host(), address.port())
+    }
+    if (trustPem.length > 0) {
+        throw "BOX001: a trust bundle requires an https endpoint"
+    }
+    return grpcPlaintext(address.host(), address.port())
+}

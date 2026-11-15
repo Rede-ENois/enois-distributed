@@ -1,0 +1,84 @@
+package box
+
+import box.EtcdService
+import box.ProtoCodec
+import engine.grpc
+import engine.grpc.GrpcServer
+import engine.grpc.GrpcLoadBalancer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+// Owns the services in dependency order: etcd, API backend, then public balancer.
+// start/run/close belong to the process owner; close may also run from its shutdown hook.
+class Box {
+    private EtcdService etcd
+    private GrpcServer api
+    private GrpcLoadBalancer balancer
+    private Int intervalMs
+    private Bool started
+    private AtomicBoolean closed
+    private CountDownLatch stopped
+
+    public constructor(EtcdService etcd, Int apiPort, Int publicPort, Int intervalMs) {
+        if (intervalMs < 100) {
+            throw "BOX001: poll interval must be at least 100 milliseconds"
+        }
+        this.etcd = etcd
+        this.api = grpcServerPlaintext(apiPort)
+        this.balancer = grpcLoadBalancerPlaintext(publicPort)
+        this.intervalMs = intervalMs
+        this.started = false
+        this.closed = new AtomicBoolean(false)
+        this.stopped = new CountDownLatch(1)
+        this.api.handle("enois.box.v1.Box/Health", (request: Byte[]) -> this.health())
+        this.api.handle("enois.box.v1.Box/Configure", (request: Byte[]) -> ProtoCodec.ok())
+        this.api.handle("enois.box.v1.Box/Register", (request: Byte[]) -> ProtoCodec.ok())
+    }
+
+    void start() {
+        if (this.started || this.closed.get()) {
+            throw "BOX002: box has already been started or closed"
+        }
+        try {
+            // An unavailable etcd leaves an inspectable, unhealthy API and is retried by run().
+            this.etcd.poll()
+            this.api.start()
+            this.balancer.target("local-api", "127.0.0.1", this.api.port(), 1)
+            this.balancer.route("enois.box.v1.Box/Health")
+            this.balancer.route("enois.box.v1.Box/Configure")
+            this.balancer.route("enois.box.v1.Box/Register")
+            this.balancer.start()
+            this.started = true
+        } catch (String error) {
+            this.close()
+            throw error
+        }
+    }
+
+    // Public so a Kof spawn can enter it in integration tests (see AGENTS.md).
+    public void run() {
+        if (!this.started || this.closed.get()) {
+            throw "BOX002: start the box before running it"
+        }
+        while (!this.stopped.await(this.intervalMs as Long, TimeUnit.MILLISECONDS)) {
+            this.etcd.poll()
+        }
+    }
+
+    public Byte[] health() {
+        return this.etcd.health()
+    }
+
+    Int port() { return this.balancer.port() }
+    Int backendPort() { return this.api.port() }
+
+    void close() {
+        if (this.closed.compareAndSet(false, true)) {
+            this.stopped.countDown()
+            this.balancer.close()
+            this.api.close()
+            this.etcd.close()
+        }
+    }
+}
