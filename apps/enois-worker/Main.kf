@@ -1,0 +1,35 @@
+import box
+import box.Environment
+import internal.control
+import internal.worker.WorkerAgent
+import internal.worker.WorkerShutdown
+import internal.security.Tokens
+import java.lang.Runtime
+import java.lang.Runnable
+import java.lang.Thread
+
+main() {
+    var nodeId = Environment.text("WORKER_NODE_ID", "worker-01")
+    var address = Environment.text("WORKER_ADDRESS", "")
+    var token = Environment.text("WORKER_TOKEN", "")
+    Tokens.requireWorkerToken(token)
+    validateNodeId(nodeId)
+    validateNodeText(address, 256)
+    var timeoutMs = Environment.number("WORKER_TIMEOUT_MS", 2000, 1, 60000)
+    var retryMin = Environment.number("WORKER_RETRY_MIN_MS", 250, 100, 60000)
+    var retryMax = Environment.number("WORKER_RETRY_MAX_MS", 5000, retryMin, 60000)
+    var client = boxConnection(Environment.text("CP_ENDPOINT", "http://127.0.0.1:50051"),
+        Environment.text("CP_CA_PEM", ""))
+    try {
+        var agent = WorkerAgent(client, nodeId, address, token, timeoutMs as Long, retryMin, retryMax)
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(WorkerShutdown(agent) as Runnable))
+            println("enois-worker: starting worker node " + nodeId)
+            agent.run()
+        } finally {
+            agent.close()
+        }
+    } finally {
+        client.close()
+    }
+}

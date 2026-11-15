@@ -8,7 +8,7 @@ import java.util.List;
 // Each executable is a separate Kof module, sharing src as its dependency root.
 class CompileApps {
     public static void main(String[] args) throws Exception {
-        for (String app : List.of("box", "client")) {
+        for (String app : List.of("enois-cp", "enois-worker", "enoisctl")) {
             var compiler = new CompilerDriver();
             compiler.setExternalClasspath(Arrays.stream(args[0].split(File.pathSeparator)).map(Path::of).toList());
             compiler.setDependencySourceRoots(List.of(Path.of("src").toAbsolutePath()));

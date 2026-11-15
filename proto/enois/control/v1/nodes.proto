@@ -1,0 +1,62 @@
+syntax = "proto3";
+package enois.control.v1;
+option java_package = "control.protocol";
+option java_multiple_files = true;
+
+// Operator approval is separate from the worker's runtime registration.
+service Enrollment {
+  rpc RegisterWorker(RegisterWorkerRequest) returns (WorkerToken);
+}
+message RegisterWorkerRequest {
+  string node_id = 1;
+  string admin_token = 2; // Administrative credential; never provided to workers.
+}
+message WorkerToken {
+  string token = 1;
+  int64 expires_unix_ms = 2;
+}
+
+// Single-control-plane membership, gated by a CP-issued per-node bearer token.
+service NodeRegistry {
+  rpc Register(RegisterNodeRequest) returns (RegisterNodeResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc GetNode(GetNodeRequest) returns (Node);
+  rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+}
+
+message RegisterNodeRequest {
+  string node_id = 1;
+  string instance_id = 2; // Random per agent process; reused on registration retry.
+  string address = 3; // Descriptive only; the CP does not dial this address.
+  string enrollment_token = 4;
+}
+message RegisterNodeResponse {
+  string session_id = 1;
+  int32 heartbeat_interval_ms = 2;
+  int32 offline_timeout_ms = 3;
+}
+message HeartbeatRequest {
+  string node_id = 1;
+  string session_id = 2;
+  bool agent_healthy = 3;
+  string detail = 4;
+}
+message HeartbeatResponse {}
+message GetNodeRequest { string node_id = 1; }
+message ListNodesRequest {}
+enum NodeStatus {
+  NODE_STATUS_UNSPECIFIED = 0;
+  ONLINE = 1;
+  OFFLINE = 2;
+}
+message Node {
+  string node_id = 1;
+  string instance_id = 2;
+  string address = 3;
+  NodeStatus status = 4;
+  int64 registered_unix_ms = 5;
+  int64 last_seen_unix_ms = 6;
+  bool agent_healthy = 7; // Latest self-report, not application readiness.
+  string detail = 8;
+}
+message ListNodesResponse { repeated Node nodes = 1; }

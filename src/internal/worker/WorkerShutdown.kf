@@ -1,0 +1,10 @@
+package internal.worker
+
+import internal.worker.WorkerAgent
+import java.lang.Runnable
+
+class WorkerShutdown implements Runnable {
+    private WorkerAgent agent
+    public constructor(WorkerAgent agent) { this.agent = agent }
+    public void run() { this.agent.close() }
+}

@@ -1,0 +1,195 @@
+package internal.control
+
+import internal.control.NodeSession
+import internal.control.NodeCodec
+import internal.control.NodeListCodec
+import internal.security.EnrollmentStore
+import internal.security.Tokens
+import engine.grpc.GrpcResponse
+import java.lang.Character
+import java.lang.System
+import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+
+class NodeRegistry {
+    private Map<String, NodeSession> nodes
+    private ReentrantLock lock
+    private Int intervalMs
+    private Int timeoutMs
+    private EnrollmentStore enrollments
+    private String adminToken
+
+    public constructor(Int intervalMs, Int timeoutMs, EnrollmentStore enrollments, String adminToken) {
+        if (intervalMs < 100 || intervalMs > 60000 || timeoutMs < intervalMs * 3 || timeoutMs > 3600000) {
+            throw "NODE001: heartbeat interval must be 100–60000 ms and timeout at least three intervals, at most one hour"
+        }
+        this.nodes = mapOf<String, NodeSession>()
+        this.lock = new ReentrantLock()
+        this.intervalMs = intervalMs
+        this.timeoutMs = timeoutMs
+        Tokens.requireAdminToken(adminToken)
+        this.enrollments = enrollments
+        this.adminToken = adminToken
+    }
+
+    public GrpcResponse enroll(Byte[] request) {
+        var nodeId = ""
+        var credential = ""
+        try {
+            var message = NodeCodec.enrollment(request)
+            nodeId = message.getNodeId()
+            credential = message.getAdminToken()
+            validateNodeId(nodeId)
+        } catch (String error) {
+            return GrpcResponse(3, "invalid worker enrollment", new Byte[0])
+        }
+        if (!Tokens.matches(this.adminToken, credential)) {
+            return GrpcResponse(16, "administrator credential required", new Byte[0])
+        }
+        try {
+            return GrpcResponse(0, "", this.enrollments.issue(nodeId).toByteArray())
+        } catch (String error) {
+            return GrpcResponse(13, "cannot persist worker enrollment", new Byte[0])
+        }
+    }
+
+    public GrpcResponse register(Byte[] request) {
+        // Only decoding/validation failures are INVALID_ARGUMENT, not internal faults.
+        var nodeId = ""
+        var instanceId = ""
+        var address = ""
+        var token = ""
+        try {
+            var message = NodeCodec.registration(request)
+            nodeId = message.getNodeId()
+            instanceId = message.getInstanceId()
+            address = message.getAddress()
+            token = message.getEnrollmentToken()
+            validateNodeId(nodeId)
+            validateNodeId(instanceId)
+            validateNodeText(address, 256)
+        } catch (String error) {
+            return GrpcResponse(3, "invalid registration", new Byte[0])
+        }
+        this.lock.lock()
+        try {
+            if (!this.enrollments.valid(nodeId, token)) {
+                return GrpcResponse(16, "valid CP-issued worker token required", new Byte[0])
+            }
+            var current = this.nodes.get(nodeId)
+            if (current != null) {
+                if (current.instanceId == instanceId && this.online(current, System.nanoTime())) {
+                    return this.registered(current.sessionId)
+                }
+            }
+            var now = System.currentTimeMillis()
+            var session = UUID.randomUUID().toString()
+            this.nodes.put(nodeId, NodeSession(nodeId, instanceId, address, session,
+                now, now, System.nanoTime(), false, "awaiting heartbeat"))
+            return this.registered(session)
+        } finally {
+            this.lock.unlock()
+        }
+    }
+
+    public GrpcResponse heartbeat(Byte[] request) {
+        var nodeId = ""
+        var sessionId = ""
+        var healthy = false
+        var detail = ""
+        try {
+            var message = NodeCodec.heartbeatMessage(request)
+            nodeId = message.getNodeId()
+            sessionId = message.getSessionId()
+            healthy = message.getAgentHealthy()
+            detail = message.getDetail()
+            validateNodeId(nodeId)
+            validateNodeId(sessionId)
+            validateNodeText(detail, 1024)
+        } catch (String error) {
+            return GrpcResponse(3, "invalid heartbeat", new Byte[0])
+        }
+        this.lock.lock()
+        try {
+            var current = this.nodes.get(nodeId)
+            if (current == null) {
+                return GrpcResponse(5, "register this node first", new Byte[0])
+            }
+            var now = System.nanoTime()
+            if (current.sessionId != sessionId || !this.online(current, now)) {
+                return GrpcResponse(10, "session expired or replaced; register again", new Byte[0])
+            }
+            this.nodes.put(nodeId, NodeSession(current.nodeId, current.instanceId, current.address,
+                current.sessionId, current.registered, System.currentTimeMillis(), now, healthy, detail))
+            return GrpcResponse(0, "", new Byte[0])
+        } finally {
+            this.lock.unlock()
+        }
+    }
+
+    public GrpcResponse getNode(Byte[] request) {
+        var nodeId = ""
+        try {
+            nodeId = NodeCodec.requestedNode(request)
+            validateNodeId(nodeId)
+        } catch (String error) {
+            return GrpcResponse(3, "invalid node ID", new Byte[0])
+        }
+        this.lock.lock()
+        try {
+            var current = this.nodes.get(nodeId)
+            if (current == null) { return GrpcResponse(5, "node not found", new Byte[0]) }
+            return GrpcResponse(0, "", this.snapshot(current, System.nanoTime()))
+        } finally {
+            this.lock.unlock()
+        }
+    }
+
+    public GrpcResponse listNodes(Byte[] request) {
+        try { NodeCodec.checkList(request) } catch (String error) {
+            return GrpcResponse(3, "invalid list request", new Byte[0])
+        }
+        this.lock.lock()
+        try {
+            var result = new NodeListCodec()
+            var now = System.nanoTime()
+            for (var node in this.nodes.values()) { result.add(this.snapshot(node, now)) }
+            return GrpcResponse(0, "", result.bytes())
+        } finally {
+            this.lock.unlock()
+        }
+    }
+
+    private GrpcResponse registered(String sessionId) {
+        return GrpcResponse(0, "", NodeCodec.registered(sessionId, this.intervalMs, this.timeoutMs))
+    }
+
+    private Bool online(NodeSession node, Long now) {
+        return now - node.lastSeenNanos < (this.timeoutMs as Long) * 1000000L
+    }
+
+    private Byte[] snapshot(NodeSession node, Long now) {
+        return NodeCodec.node(node.nodeId, node.instanceId, node.address, this.online(node, now),
+            node.registered, node.lastSeen, node.agentHealthy, node.detail)
+    }
+}
+
+void validateNodeId(String value) {
+    if (value.length < 1 || value.length > 128) { throw "NODE001: invalid ID length" }
+    for (var i = 0; i < value.length; i++) {
+        var c = value.charAt(i)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+            throw "NODE001: IDs require ASCII letters, digits, dot, dash or underscore"
+        }
+    }
+}
+
+void validateNodeText(String value, Int limit) {
+    if (value.length > limit) { throw "NODE001: text too long" }
+    for (var i = 0; i < value.length; i++) {
+        if (Character.isISOControl(value.charAt(i) as Int)) {
+            throw "NODE001: text must not contain control characters"
+        }
+    }
+}

@@ -5,6 +5,8 @@ import box.EtcdService
 import box.ProtoCodec
 import box.testing.EtcdFixture
 import box.testing.BoxProbe
+import internal.control.NodeRegistry
+import internal.control.testing.NodeProbe
 import engine.grpc
 import kof.time
 
@@ -77,7 +79,7 @@ test "box orchestrates polling and all three APIs through the load balancer", "i
     var fixture = EtcdFixture.start()
     fixture.failPut(true)
     var etcd = EtcdService(grpcPlaintext("127.0.0.1", fixture.port()), "api-test", "/config", 500L)
-    var box = Box(etcd, 0, 0, 100)
+    var box = Box(etcd, 0, 0, 100, NodeRegistry(1000, 5000, NodeProbe.store(60000L), NodeProbe.adminToken()))
     box.start()
     var probe = new BoxProbe(box.port())
     // Kof 0.7.0 cannot lower spawn inside try/finally (see AGENTS.md).

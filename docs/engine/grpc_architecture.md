@@ -50,8 +50,8 @@ validation errors occur before that conversion and are thrown to the caller.
 
 `GrpcServer` registers handlers before startup. `handle` returns the handler's
 bytes with OK status. `handleResponse` sends payload only for code 0; for other
-codes it sends a gRPC error with the supplied description. Thrown handler errors
-become UNKNOWN (2). Methods are grouped into one service definition per service
+codes it sends a gRPC error with the supplied description. Thrown Kof strings and Java runtime exceptions
+become UNKNOWN (2); checked Java exceptions require normalization in the codec. Methods are grouped into one service definition per service
 name so adding another method does not replace earlier registrations.
 
 ## Load balancing

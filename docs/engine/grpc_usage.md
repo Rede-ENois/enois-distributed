@@ -1,8 +1,10 @@
 # Using the gRPC module from Kof
 
 Applications import `engine.grpc` and exchange serialized protobuf `Byte[]`
-values. Add one of the complete examples below as `src/Main.kf`, run
-`./scripts/build.sh`, and launch it using the [runtime instructions](grpc_dependencies.md#run-an-application).
+values. For a standalone example, add one complete example below as
+`src/Main.kf`, then use the dedicated compile/launch commands in the
+[runtime instructions](grpc_dependencies.md#run-an-application). Keep shared `src`
+free of entry points when building the included `apps` modules.
 Use one example at a time: a Kof source directory can contain only one `main()`.
 
 ## Call a local server
@@ -60,8 +62,10 @@ as `byte[] encode(String value)` and `String decode(byte[] payload)`. Kof's
 For a working codec reference, see
 [GrpcProbe.java](../../tests/interop/engine/grpc/testing/GrpcProbe.java), which uses
 `StringValue.of(text).toByteArray()` and `StringValue.parseFrom(payload).getValue()`.
-That class and its protobuf dependency are test fixtures. Add a production
-protobuf runtime dependency and generated message sources for your own service.
+That class is a test fixture. Production codec examples are
+[ProtoCodec.java](../../src/interop/box/ProtoCodec.java) and
+[NodeCodec.java](../../src/interop/internal/control/NodeCodec.java); Maven already generates
+message classes from `proto` and includes the protobuf runtime.
 Use the exact full method name declared by the peer, for example
 `example.Echo/Echo`; a Kof package rename does not rename the wire service.
 

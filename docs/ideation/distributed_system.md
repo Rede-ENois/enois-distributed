@@ -1,3 +1,7 @@
+> Visão original de longo prazo. Este documento não representa funcionalidades
+> já implementadas. O [plano de implementação](../planning/plan.md) define os marcos e o
+> [desenho do sistema](../system/system_design.md) registra as decisões atuais.
+
 
 Arquitetura descentralizada, cooperativa e resiliente de processamento e infraestrutura
 

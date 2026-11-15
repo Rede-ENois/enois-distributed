@@ -12,9 +12,13 @@ fi
 mkdir -p target
 test_dir=$(mktemp -d "$PWD/target/etcd-smoke.XXXXXX")
 etcd_pid=
-box_pid=
+cp_pid=
+worker_pid=
+cp_admin_token=$(openssl rand -hex 32)
+worker_token=
 cleanup() {
-    if [[ -n "$box_pid" ]]; then kill "$box_pid" 2>/dev/null || true; wait "$box_pid" 2>/dev/null || true; fi
+    if [[ -n "$worker_pid" ]]; then kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true; fi
+    if [[ -n "$cp_pid" ]]; then kill "$cp_pid" 2>/dev/null || true; wait "$cp_pid" 2>/dev/null || true; fi
     if [[ -n "$etcd_pid" ]]; then kill "$etcd_pid" 2>/dev/null || true; wait "$etcd_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
@@ -29,7 +33,7 @@ for sock in sockets:
 PY
 )
 export ETCD_ENDPOINT="http://127.0.0.1:$etcd_port"
-export BOX_ENDPOINT="http://127.0.0.1:$api_port"
+export CP_ENDPOINT="http://127.0.0.1:$api_port"
 export ETCDCTL_ENDPOINTS="$ETCD_ENDPOINT"
 start_etcd() {
     "$etcd_bin" --name smoke --data-dir "$test_dir/data" \
@@ -48,31 +52,70 @@ start_etcd() {
 await_value() {
     local expected=$1
     for ((attempt=0; attempt<80; attempt++)); do
-        if ! kill -0 "$box_pid" 2>/dev/null; then
-            cat "$test_dir/box.log" >&2
+        if ! kill -0 "$cp_pid" 2>/dev/null; then
+            cat "$test_dir/control-plane.log" >&2
             return 1
         fi
-        if ./scripts/box-client health >"$test_dir/health.log" 2>&1 && \
+        if ./scripts/enoisctl health >"$test_dir/health.log" 2>&1 && \
             rg -q "value: \"$expected\"" "$test_dir/health.log"; then return; fi
         sleep 0.1
     done
     cat "$test_dir/health.log" >&2
-    printf 'Box did not serve expected value; see %s\n' "$test_dir" >&2
+    printf 'Control plane did not serve expected value; see %s\n' "$test_dir" >&2
+    return 1
+}
+start_cp() {
+    CP_PORT="$api_port" CP_BACKEND_PORT="$backend_port" CP_NODE_ID=smoke \
+        CP_ADMIN_TOKEN="$cp_admin_token" CP_ENROLLMENT_FILE="$test_dir/workers.properties" \
+        CP_POLL_INTERVAL_MS=100 ETCD_TIMEOUT_MS=200 \
+        CP_HEARTBEAT_INTERVAL_MS=200 CP_OFFLINE_TIMEOUT_MS=2000 \
+        ./scripts/enois-cp >>"$test_dir/control-plane.log" 2>&1 &
+    cp_pid=$!
+}
+start_worker() {
+    WORKER_TOKEN="$worker_token" WORKER_NODE_ID=worker-01 WORKER_TIMEOUT_MS=300 WORKER_RETRY_MIN_MS=100 WORKER_RETRY_MAX_MS=500 \
+        ./scripts/enois-worker >>"$test_dir/worker.log" 2>&1 &
+    worker_pid=$!
+}
+await_node() {
+    local expected=$1
+    for ((attempt=0; attempt<40; attempt++)); do
+        if ./scripts/enoisctl node worker-01 >"$test_dir/node.log" 2>&1 && \
+            rg -q "status: $expected" "$test_dir/node.log"; then return; fi
+        sleep 0.1
+    done
+    cat "$test_dir/node.log" "$test_dir/worker.log" >&2
+    printf 'Worker did not become %s; see %s\n' "$expected" "$test_dir" >&2
     return 1
 }
 start_etcd
 "$etcdctl_bin" put /enois/config/message initial >/dev/null
-BOX_PORT="$api_port" BOX_BACKEND_PORT="$backend_port" BOX_NODE_ID=smoke \
-    BOX_POLL_INTERVAL_MS=100 ETCD_TIMEOUT_MS=200 \
-    ./scripts/box >"$test_dir/box.log" 2>&1 &
-box_pid=$!
+start_cp
 await_value initial
+if WORKER_TOKEN= ./scripts/enois-worker >"$test_dir/missing-token.log" 2>&1; then exit 1; fi
+rg -q 'ENROLL001' "$test_dir/missing-token.log"
+if CP_ADMIN_TOKEN=not-the-administrative-credential-0001 \
+    ./scripts/enoisctl register worker-01 >"$test_dir/denied-enrollment.log" 2>&1; then exit 1; fi
+rg -q 'RPC failed: 16' "$test_dir/denied-enrollment.log"
+if WORKER_TOKEN=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA WORKER_NODE_ID=worker-01 \
+    timeout 10s ./scripts/enois-worker >"$test_dir/denied-worker.log" 2>&1; then
+    exit 1
+else
+    test "$?" = 1
+fi
+rg -q 'WORKER003' "$test_dir/denied-worker.log"
+worker_token=$(CP_ADMIN_TOKEN="$cp_admin_token" ./scripts/enoisctl register worker-01)
+test "${#worker_token}" = 43
+if ./scripts/enoisctl node worker-01 >"$test_dir/not-joined.log" 2>&1; then exit 1; fi
+rg -q 'RPC failed: 5' "$test_dir/not-joined.log"
+start_worker
+await_node ONLINE
+./scripts/enoisctl nodes >"$test_dir/nodes.log"
+rg -q 'node_id: "worker-01"' "$test_dir/nodes.log"
 "$etcdctl_bin" get /enois/boxes/smoke/heartbeat --print-value-only >"$test_dir/heartbeat.log"
 test -s "$test_dir/heartbeat.log"
-./scripts/box-client configure example ignored >"$test_dir/configure.log"
+./scripts/enoisctl configure example ignored >"$test_dir/configure.log"
 rg -q 'ok: true' "$test_dir/configure.log"
-./scripts/box-client register worker-1 localhost:9000 >"$test_dir/register.log"
-rg -q 'ok: true' "$test_dir/register.log"
 "$etcdctl_bin" put /enois/config/message updated >/dev/null
 await_value updated
 kill "$etcd_pid"
@@ -80,20 +123,33 @@ wait "$etcd_pid" || test "$?" = 143
 etcd_pid=
 unhealthy=false
 for ((attempt=0; attempt<80; attempt++)); do
-    if ! ./scripts/box-client health >"$test_dir/unhealthy.log" 2>&1 && \
+    if ! ./scripts/enoisctl health >"$test_dir/unhealthy.log" 2>&1 && \
         rg -q 'error: "etcd' "$test_dir/unhealthy.log"; then unhealthy=true; break; fi
     sleep 0.1
 done
 test "$unhealthy" = true
-./scripts/box-client configure ignored ignored >/dev/null
-./scripts/box-client register ignored ignored >/dev/null
+await_node ONLINE
+./scripts/enoisctl configure ignored ignored >/dev/null
+CP_ADMIN_TOKEN="$cp_admin_token" ./scripts/enoisctl register worker-02 >/dev/null
 start_etcd
 await_value updated
-kill "$box_pid"
-wait "$box_pid" || test "$?" = 143
-box_pid=
-if ./scripts/box-client health >"$test_dir/stopped.log" 2>&1; then
-    printf 'Box still answered after shutdown\n' >&2
+kill -KILL "$worker_pid"
+wait "$worker_pid" || test "$?" = 137
+worker_pid=
+await_node OFFLINE
+start_worker
+await_node ONLINE
+kill "$cp_pid"
+wait "$cp_pid" || test "$?" = 143
+cp_pid=
+start_cp
+await_value updated
+await_node ONLINE
+kill "$cp_pid"
+wait "$cp_pid" || test "$?" = 143
+cp_pid=
+if ./scripts/enoisctl health >"$test_dir/stopped.log" 2>&1; then
+    printf 'Control plane still answered after shutdown\n' >&2
     exit 1
 fi
-printf 'Real etcd test passed: polling, API/client, outage, recovery and shutdown. Logs: %s\n' "$test_dir"
+printf 'Real etcd test passed: token enrollment, rejection without approval, worker join/expiry, CP restart, outage/recovery and shutdown. Logs: %s\n' "$test_dir"

@@ -1,37 +1,56 @@
-# MVP Backlog
+# Delivery backlog
 
-## Phase 1: Foundation and communication
-- [ ] Define the protocols and state model
-  Create Protocol Buffers for node enrollment, connection, heartbeats, assignments, status reports, and lifecycle commands. Define node IDs, session generations, and state transitions.
-- [ ] Build the minimal Control Plane API
-  Implement a Go service exposing gRPC endpoints, tracking connected nodes, and providing a small administrative API for node inspection. Start with one replica.
-- [ ] Build the Worker Agent
-  Create a lightweight client that establishes an outbound gRPC connection, authenticates, registers, sends heartbeats, reconnects, and reports backend readiness.
+Follow the canonical [milestone plan](plan.md) and [system design](../system/system_design.md).
+The implementation language is Kof on the JVM, with small Java interoperability
+helpers where required. M0's transport and etcd connectivity prototype is complete.
 
-## Phase 2: Application execution and real requests
-- [ ] Package the application backend
-  Run the same backend on all workers, initially with Docker Compose or an equivalent local installation. Provide health/readiness endpoints and a version identifier.
-- [ ] Implement the trusted Data Access API
-  Expose narrow authenticated application read/write operations backed by PostgreSQL. Keep database credentials entirely on trusted infrastructure.
-- [ ] Build the API Gateway and reverse tunnel
-  Accept frontend REST requests and forward them over worker-initiated connections to eligible backend instances. Keep this runtime path independent of Control Plane lookups.
-- [ ] Implement basic routing and failover
-  Select a ready worker, apply request deadlines and capacity limits, exclude disconnected nodes, and redirect subsequent traffic to healthy nodes.
+## M1 — Worker membership (implemented)
 
-## Phase 3: Cluster coordination and resilience
-- [ ] Integrate etcd for coordination
-  Store durable desired state, node identity metadata, assignment revisions, and coordination leases. Keep high-frequency heartbeats out of etcd.
-- [ ] Implement reconciliation and deployment version control
-  Compare desired backend version and runtime state against reported worker state. Mark outdated workers ineligible, support drain and controlled reactivation.
-- [ ] Deploy Control Plane and gateway HA
-  Run multiple Control Plane and gateway replicas, a three-member etcd cluster, and a protected highly available Data Plane/database.
-- [ ] Test failure recovery
-  Kill a worker, CP replica, gateway, and etcd member. Test reconnects, stale sessions, gateway recovery, database restoration, and data correctness.
+- [x] Versioned registration, heartbeat, and inspection protobufs; stable IDs,
+  session fencing, idempotent live registration retries, Online/Offline semantics.
+- [x] Single-replica in-memory Node Manager behind the existing control-plane balancer.
+- [x] Worker executable with outbound calls, agent health, bounded reconnects,
+  session renewal, and shutdown. Membership does not require etcd availability.
+- [x] Administrative pre-registration, per-node expiring worker tokens, persisted
+  hashes, and token-gated joins/reconnects.
+- [x] Inspect workers with enoisctl; document two-machine setup and timeout.
+- [x] Verify expiry, stale reports, concurrency, reconnects, and CP restart.
 
-## Phase 4: Security and operations
-- [ ] Secure node enrollment and communication
-  Use approved bootstrap credentials, per-node mTLS identity, revocation, scoped authorization, and restricted worker egress.
-- [ ] Implement observability
-  Collect node and gateway metrics, application request latency, errors, logs, and distributed traces. Add a basic operations dashboard.
-- [ ] Implement basic local cache
-  Add cache only for approved data, with TTLs or revision-based invalidation and a safe fallback to authoritative reads.
+## M2 — Application execution
+
+- [ ] Versioned backend artifact and trusted-worker installation, initially
+  Docker Compose or equivalent; explicit health, readiness, and version.
+- [ ] Narrow trusted Data Access API backed by PostgreSQL; no database credentials
+  on contributor workers. Test-only authorized writes before broader exposure.
+- [ ] REST gateway and worker-initiated request tunnel; keep request routing
+  independent of synchronous CP lookups.
+- [ ] Two-worker end-to-end reads/writes and consistent persisted data.
+- [ ] Assignment, readiness, and lifecycle protocols as execution is introduced.
+
+## M3 — Recovery and durable coordination
+
+- [ ] Third worker; exclude disconnected or unready workers from routing, with
+  request deadlines, capacity limits, and failover for subsequent requests.
+- [ ] Durable desired state, identity metadata, assignment revisions, coordination
+  leases in etcd; keep high-frequency heartbeats in memory.
+- [ ] Reconcile desired and reported backend versions; drain, update, rollback,
+  restore replicas, and reactivate workers safely.
+- [ ] Test worker partitions, stale sessions, deployment failures, and data recovery.
+
+## M4 — External contributors and operations
+
+- [ ] Single-use bootstrap exchange, per-node mTLS identity, authorization,
+  rotation, revocation, scoped data access, isolation, and restricted egress.
+- [ ] Extend the engine handler/forwarding boundary to carry authenticated caller
+  identity and required request context before enforcing node policy.
+- [ ] HA CP/gateway replicas, shared session ownership/fencing, three-member etcd,
+  and protected highly available data services/database.
+- [ ] Fail CP/gateway replicas and etcd members; verify reconnects, routing,
+  restoration, and application correctness.
+- [ ] Node/gateway metrics, application latency/errors, logs, traces, and operations
+  dashboard. Explicitly test unauthorized and revoked nodes.
+
+## Deferred optimizations
+
+- [ ] Approved-data local cache with TTL/revision invalidation and authoritative
+  fallback, when application requirements justify it.

@@ -2,6 +2,7 @@ package box
 
 import box.EtcdService
 import box.ProtoCodec
+import internal.control.NodeRegistry
 import engine.grpc
 import engine.grpc.GrpcServer
 import engine.grpc.GrpcLoadBalancer
@@ -20,7 +21,7 @@ class Box {
     private AtomicBoolean closed
     private CountDownLatch stopped
 
-    public constructor(EtcdService etcd, Int apiPort, Int publicPort, Int intervalMs) {
+    public constructor(EtcdService etcd, Int apiPort, Int publicPort, Int intervalMs, NodeRegistry registry) {
         if (intervalMs < 100) {
             throw "BOX001: poll interval must be at least 100 milliseconds"
         }
@@ -34,6 +35,11 @@ class Box {
         this.api.handle("enois.box.v1.Box/Health", (request: Byte[]) -> this.health())
         this.api.handle("enois.box.v1.Box/Configure", (request: Byte[]) -> ProtoCodec.ok())
         this.api.handle("enois.box.v1.Box/Register", (request: Byte[]) -> ProtoCodec.ok())
+        this.api.handleResponse("enois.control.v1.Enrollment/RegisterWorker", (request: Byte[]) -> registry.enroll(request))
+        this.api.handleResponse("enois.control.v1.NodeRegistry/Register", (request: Byte[]) -> registry.register(request))
+        this.api.handleResponse("enois.control.v1.NodeRegistry/Heartbeat", (request: Byte[]) -> registry.heartbeat(request))
+        this.api.handleResponse("enois.control.v1.NodeRegistry/GetNode", (request: Byte[]) -> registry.getNode(request))
+        this.api.handleResponse("enois.control.v1.NodeRegistry/ListNodes", (request: Byte[]) -> registry.listNodes(request))
     }
 
     void start() {
@@ -48,6 +54,11 @@ class Box {
             this.balancer.route("enois.box.v1.Box/Health")
             this.balancer.route("enois.box.v1.Box/Configure")
             this.balancer.route("enois.box.v1.Box/Register")
+            this.balancer.route("enois.control.v1.Enrollment/RegisterWorker")
+            this.balancer.route("enois.control.v1.NodeRegistry/Register")
+            this.balancer.route("enois.control.v1.NodeRegistry/Heartbeat")
+            this.balancer.route("enois.control.v1.NodeRegistry/GetNode")
+            this.balancer.route("enois.control.v1.NodeRegistry/ListNodes")
             this.balancer.start()
             this.started = true
         } catch (String error) {

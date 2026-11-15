@@ -28,14 +28,15 @@ Versions and scopes below come from [pom.xml](../../pom.xml).
 | `io.grpc:grpc-netty-shaded` | 1.85.1 | Runtime transport and its shaded Netty implementation |
 | `io.grpc:grpc-stub` | 1.85.1 | Unary client and server call helpers, metadata attachment |
 | `io.grpc:grpc-protobuf` | 1.85.1 | Test only; generated protobuf marshallers for independent peers |
+| `com.google.protobuf:protobuf-java` | 3.25.9 | Production protobuf message codecs for box/control APIs and etcd requests |
+| `protobuf-maven-plugin` | 0.6.1 | Generates message classes from `proto` using protoc 3.25.9 |
 | `maven-compiler-plugin` | 3.14.1 | Compile `src/interop` and `tests/interop` for Java 21 |
 | `maven-dependency-plugin` | 3.8.1 | Write dependency classpaths consumed by the scripts |
 
-Maven resolves transitive dependencies. The production module accepts bytes and
-does not include a `.proto` generation step. Applications that encode generated
-messages must add their generated classes and protobuf runtime to their own
-compile and runtime classpaths; the test-only `grpc-protobuf` dependency does not
-provide a production codec API for this module.
+Maven resolves transitive dependencies and generates application messages from
+`proto` before compiling the Java codecs. The raw-byte engine itself does not
+encode protobuf; box/control codecs use the production `protobuf-java` runtime.
+Service stubs are not generated; RPCs use the existing engine method descriptors.
 
 ## Build
 
@@ -55,7 +56,8 @@ and embedded JDK; it does not select the compiler executable.
 
 | Output | Contents |
 | --- | --- |
-| `target/classes` | Java shims in `engine.grpc` |
+| `target/classes` | Java engine shims, application codecs, generated protobuf messages |
+| `target/enois-cp`, `target/enoisctl`, `target/enois-worker` | Separate executable modules with shared Kof dependencies |
 | `target/kof` | Compiled Kof sources, including `engine/grpc` |
 | `target/classpath.txt` | Resolved runtime dependency jars |
 | `target/test-classes` | Java integration fixtures |
@@ -63,14 +65,29 @@ and embedded JDK; it does not select the compiler executable.
 | `target/test-classpath.txt` | Resolved test dependency jars |
 | `target/test-certs` | Generated test CA, identities, and private keys |
 
-The normal build clears `target/kof`. After moving or deleting Java sources, run
+The normal build clears the Kof library and executable output directories.
+After moving or deleting Java sources, run
 `"${MVN:-mvn}" -B -q clean` first to remove stale Java classes too.
 
 ## Run an application
 
-Put an application entry point at `src/Main.kf` as shown in the
-[usage guide](grpc_usage.md), then build. With the standard Kof installation
-layout, launch it with:
+The included executables use `scripts/enois-cp`, `scripts/enoisctl`, and
+`scripts/enois-worker`, each built as a separate module under `apps`. Keep shared
+`src` free of entry points when building these applications.
+
+For a standalone engine example, put an application entry point at `src/Main.kf`
+as shown in the [usage guide](grpc_usage.md), then compile only the shared root.
+The normal build also builds the separate application modules, so do not use it
+with this extra entry point:
+
+```sh
+"${MVN:-mvn}" -B -q compile dependency:build-classpath \
+  -Dmdep.includeScope=runtime -Dmdep.outputFile=target/classpath.txt
+"${KOF:-kof}" build --target jvm --output target/kof \
+  --classpath "target/classes:$(cat target/classpath.txt)"
+```
+
+With the standard Kof installation layout, launch it with:
 
 ```sh
 kof_launcher=$(readlink -f "$(command -v "${KOF:-kof}")")
@@ -103,6 +120,11 @@ runner. `kof check` alone cannot validate bytecode lowering or Java interop.
 | [GrpcClientTest.kf](../../tests/GrpcClientTest.kf) | Protobuf round trips, metadata isolation, reuse, statuses, limits, deadlines, cancellation, validation, unavailability, and mutual TLS |
 | [GrpcServerTest.kf](../../tests/GrpcServerTest.kf) | Independent protobuf client, handlers, registration, lifecycle, errors, concurrent calls, size limits, and mutual TLS |
 | [GrpcLoadBalancerTest.kf](../../tests/GrpcLoadBalancerTest.kf) | Configuration, weighted distribution, least-in-flight selection, ejection, cooldown, all-target fallback, probes, and mutual TLS |
+
+The same runner includes [BoxTest.kf](../../tests/BoxTest.kf) for the M0 etcd
+service/API and [WorkerTest.kf](../../tests/WorkerTest.kf) for M1 membership,
+session expiry/fencing, registration concurrency, partitions, backoff, and CP
+restart. See the [worker guide](../workers.md).
 
 Tests need permission to bind loopback ports. Generated certificates under
 `target/test-certs` are fixtures for local tests, not deployed identities.

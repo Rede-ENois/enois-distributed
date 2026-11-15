@@ -1,0 +1,44 @@
+import box
+import box.Box
+import box.BoxShutdown
+import box.EtcdService
+import box.Environment
+import internal.control.NodeRegistry
+import internal.security.EnrollmentStore
+import internal.security.Tokens
+import java.lang.Runtime
+import java.lang.Runnable
+import java.lang.Thread
+
+main() {
+    // Validate configuration before allocating transport resources.
+    var backendPort = Environment.number("CP_BACKEND_PORT", 50052, 0, 65535)
+    var publicPort = Environment.number("CP_PORT", 50051, 0, 65535)
+    var intervalMs = Environment.number("CP_POLL_INTERVAL_MS", 2000, 100, 3600000)
+    var timeoutMs = Environment.number("ETCD_TIMEOUT_MS", 1000, 1, 60000)
+    var heartbeatMs = Environment.number("CP_HEARTBEAT_INTERVAL_MS", 1000, 100, 60000)
+    var offlineMs = Environment.number("CP_OFFLINE_TIMEOUT_MS", 5000, 300, 3600000)
+    var adminToken = Environment.text("CP_ADMIN_TOKEN", "")
+    Tokens.requireAdminToken(adminToken)
+    var tokenTtl = Environment.number("CP_TOKEN_TTL_MS", 86400000, 1000, 604800000)
+    var enrollments = new EnrollmentStore(Environment.text("CP_ENROLLMENT_FILE", "var/enois-cp/workers.properties"), tokenTtl as Long)
+    var registry = NodeRegistry(heartbeatMs, offlineMs, enrollments, adminToken)
+    var client = boxConnection(Environment.text("ETCD_ENDPOINT", "http://127.0.0.1:2379"),
+        Environment.text("ETCD_CA_PEM", ""))
+    try {
+        var etcd = EtcdService(client, Environment.text("CP_NODE_ID", "cp-01"),
+            Environment.text("CP_ETCD_KEY", "/enois/config/message"), timeoutMs as Long)
+        var box = Box(etcd, backendPort, publicPort, intervalMs, registry)
+        try {
+            box.start()
+            var hook = new Thread(BoxShutdown(box) as Runnable)
+            Runtime.getRuntime().addShutdownHook(hook)
+            println("enois-cp: control-plane API listening on " + box.port() + " (backend " + box.backendPort() + ")")
+            box.run()
+        } finally {
+            box.close()
+        }
+    } finally {
+        client.close()
+    }
+}

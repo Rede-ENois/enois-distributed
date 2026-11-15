@@ -22,15 +22,29 @@ probe falsifies one, update this file.
 
 ## Module and file rules
 
+- Runtime names are `enois-cp` (control-plane node), `enois-worker` (worker node),
+  and `enoisctl` (administration client). Use these names for launchers, app
+  directories, and build outputs. Environment prefixes are `CP_*` (including
+  the CP destination used by workers/CLI), `WORKER_*`, and `ETCD_*`. The M0
+  `box` source/wire namespace is legacy bootstrap code, not another node role.
+
+- Shared implementation packages match their paths: `internal.control` lives
+  in `src/internal/control`, and `internal.worker` in `src/internal/worker`.
+  Java helpers mirror those packages under `src/interop/internal`; Java test
+  fixtures mirror them under `tests/interop/internal` with a `testing` suffix.
+  Keep the generated protobuf package `control.protocol` and gRPC wire names
+  independent from implementation package moves. `src/api`, `src/cmd`, and
+  the remaining internal component directories are reserved for later work.
 - A module is the source root passed to the compiler: recursively collected
   `.kf` files share a module, and it may contain exactly one `main()` (PKG002 otherwise).
   Building a single file compiles the whole containing directory. Library
   packages (`src/engine/grpc`) therefore have no `main()`; only the app entry
   point does.
-- Separate executables live in `apps/box` and `apps/client`, outside the
-  shared `src` root. `scripts/CompileApps.java` compiles each with `src` as a
+- Separate executables live in `apps/enois-cp`, `apps/enoisctl`, and `apps/enois-worker`,
+  outside the shared `src` root. `scripts/CompileApps.java` compiles each with `src` as a
   dependency source root; each entry point has no package (its own module root)
-  and emits `Default.Main` into its own `target/box` or `target/client` directory.
+  and emits `Default.Main` into its own `target/enois-cp`, `target/enoisctl`, or
+  `target/enois-worker` directory.
 - Top-level functions of the same package resolve across files without
   imports (shared `validateGrpcMethod` lives in `GrpcClient.kf`, used by
   `GrpcServer.kf` too). Cross-file *types* of the same package are imported
@@ -98,8 +112,11 @@ probe falsifies one, update this file.
   `payload as Object` and `reply as Byte[]`. There is no implicit upcast —
   passing/returning `Byte[]` where `Object` is expected needs an explicit
   `as Object`.
-- `catch (String e)` catches Java exceptions and binds the exception
-  message; a message-less exception binds the string `"null"`. This is the
+- `catch (String e)` catches Java `RuntimeException` and binds the exception
+  message; a message-less exception binds the string `"null"`. Checked Java
+  exceptions (including protobuf's `InvalidProtocolBufferException`) escape it;
+  normalize decoding failures to `IllegalArgumentException` in Java codecs
+  before returning to Kof (see `internal.control.NodeCodec`). This is the
   intended failure path for foreign exceptions (gRPC statuses arrive as
   `"NAME: description"` / `"NAME"` messages, mapped back to numeric codes by
   `grpcFailure()`/`grpcStatusCodes()` in Kof).
@@ -123,6 +140,13 @@ probe falsifies one, update this file.
 
 ## Runtime behaviors discovered with Kof + gRPC (verified)
 
+- Worker admission requires CP-issued per-node enrollment tokens. `CP_ADMIN_TOKEN`
+  gates issuance through `enoisctl register NODE_ID`; `WORKER_TOKEN` gates every
+  NodeRegistry registration. Token hashes/expiry live in `CP_ENROLLMENT_FILE`;
+  keep tokens out of logs and node inspection. Java helpers in
+  `src/interop/internal/security` own JDK crypto and atomic file I/O; registration
+  and authorization policy stay in Kof. Tests use isolated stores under `target`.
+
 - Registering a second gRPC service definition with the same service name
   silently replaces the first (`UNIMPLEMENTED` for the lost methods);
   methods must be grouped per service before `addService`. The Kof server
@@ -137,6 +161,9 @@ probe falsifies one, update this file.
 
 ## Known upstream bugs and workarounds (Kof 0.7.0)
 
+- Two consecutive `close()` statements on one variable in the same block trigger
+  the ownership checker (MEM001), even for idempotent APIs. Test the repeated
+  close outside the cleanup block, as in `WorkerTest.kf` and `BoxTest.kf`.
 - `spawn` inside a `try/finally` crashes the compiler (COMP002,
   `StatementLowererTry` `NoSuchElementException`). Keep `spawn` statements
   outside `try` blocks; the tests carry a comment pointing here.

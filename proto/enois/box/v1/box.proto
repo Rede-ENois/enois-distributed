@@ -21,7 +21,8 @@ message HealthResponse {
   int64 last_success_unix_ms = 7;
   string error = 8;
 }
-// Milestone 1 placeholders: no persistence or registration side effects.
+// M0 compatibility placeholders: no persistence or worker registration effects.
+// Real worker membership uses enois.control.v1.NodeRegistry.
 message ConfigureRequest { string key = 1; string value = 2; }
 message RegisterRequest { string node_id = 1; string address = 2; }
 message OperationResponse { bool ok = 1; }

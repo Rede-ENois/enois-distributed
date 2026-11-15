@@ -1,0 +1,247 @@
+import box.Box
+import box.EtcdService
+import box.testing.EtcdFixture
+import internal.control.NodeRegistry
+import internal.control.NodeCodec
+import internal.control.testing.NodeProbe
+import internal.control.testing.NodeProxy
+import engine.grpc
+import internal.worker.WorkerAgent
+import internal.security.EnrollmentStore
+import internal.security.Tokens
+import kof.time
+
+test "membership validates payloads and fences replacement and expired sessions", "integration" {
+    var fixture = EtcdFixture.start()
+    fixture.failPut(true)
+    var box = Box(EtcdService(grpcPlaintext("127.0.0.1", fixture.port()), "membership", "/config", 100L),
+        0, 0, 100, NodeRegistry(100, 600, NodeProbe.store(60000L), NodeProbe.adminToken()))
+    box.start()
+    var probe = new NodeProbe(box.port())
+    var raw = grpcPlaintext("127.0.0.1", box.port())
+    try {
+        assert(probe.list().getNodesCount() == 0)
+        var invalid = raw.unary("enois.control.v1.NodeRegistry/Register", NodeCodec.register("bad/id", "instance", "", ""))
+        assert(invalid.code == 3)
+        assert(raw.unary("enois.control.v1.NodeRegistry/Register", new Byte[0]).code == 3)
+        for (var method in listOf("Register", "Heartbeat", "GetNode", "ListNodes")) {
+            assert(raw.unary("enois.control.v1.NodeRegistry/" + method, NodeProbe.malformedPayload()).code == 3)
+        }
+        assert(raw.unary("enois.control.v1.NodeRegistry/Register",
+            NodeCodec.register("valid-id", "instance", NodeProbe.longAddress(), "")).code == 3)
+        assert(raw.unary("enois.control.v1.NodeRegistry/Register",
+            NodeCodec.register("valid-id", "instance", NodeProbe.controlText(), "")).code == 3)
+        assert(probe.list().getNodesCount() == 0, "invalid requests never create membership")
+        assert(raw.unary("enois.control.v1.NodeRegistry/GetNode", NodeCodec.get("unknown")).code == 5)
+        assert(raw.unary("enois.control.v1.NodeRegistry/Heartbeat",
+            NodeCodec.heartbeat("unknown", "session", true, "")).code == 5)
+        var token = probe.enroll("worker-01", NodeProbe.adminToken()).getToken()
+        assert(probe.list().getNodesCount() == 0, "approval alone does not make a worker Online")
+        var session = probe.register("worker-01", "process-a", "worker.example", token)
+        assert(session.getHeartbeatIntervalMs() == 100)
+        assert(session.getOfflineTimeoutMs() == 600)
+        assert(probe.get("worker-01").getStatusValue() == 1)
+        assert(!probe.get("worker-01").getAgentHealthy())
+        assert(probe.register("worker-01", "process-a", "ignored retry", token).getSessionId() == session.getSessionId())
+        probe.heartbeat("worker-01", session.getSessionId(), false, "agent degraded")
+        var node = probe.get("worker-01")
+        assert(node.getStatusValue() == 1)
+        assert(!node.getAgentHealthy())
+        assert(node.getDetail() == "agent degraded")
+        assert(node.getAddress() == "worker.example")
+        var lastSeen = node.getLastSeenUnixMs()
+        assert(raw.unary("enois.control.v1.NodeRegistry/Heartbeat",
+            NodeCodec.heartbeat("worker-01", session.getSessionId(), true, NodeProbe.controlText())).code == 3)
+        assert(probe.get("worker-01").getLastSeenUnixMs() == lastSeen)
+        assert(probe.get("worker-01").getDetail() == "agent degraded")
+        var replacement = probe.register("worker-01", "process-b", "new address", token)
+        assert(replacement.getSessionId() != session.getSessionId())
+        var stale = raw.unary("enois.control.v1.NodeRegistry/Heartbeat",
+            NodeCodec.heartbeat("worker-01", session.getSessionId(), true, "stale"))
+        assert(stale.code == 10)
+        assert(probe.get("worker-01").getInstanceId() == "process-b")
+        var seen = probe.get("worker-01").getLastSeenUnixMs()
+        assert(probe.awaitState("worker-01", false, false))
+        assert(probe.get("worker-01").getLastSeenUnixMs() == seen)
+        var expired = raw.unary("enois.control.v1.NodeRegistry/Heartbeat",
+            NodeCodec.heartbeat("worker-01", replacement.getSessionId(), true, "late"))
+        assert(expired.code == 10)
+        assert(probe.get("worker-01").getStatusValue() == 2)
+        var renewed = probe.register("worker-01", "process-b", "new address", token)
+        assert(renewed.getSessionId() != replacement.getSessionId())
+        probe.heartbeat("worker-01", renewed.getSessionId(), true, "recovered")
+        assert(probe.get("worker-01").getAgentHealthy())
+        assert(probe.list().getNodesCount() == 1)
+        assert(probe.concurrentRegistrationIsIdempotent())
+    } finally {
+        raw.close()
+        probe.close()
+        box.close()
+        fixture.close()
+    }
+}
+
+test "registration retries do not renew the heartbeat timeout" {
+    var store = NodeProbe.store(60000L)
+    var registry = NodeRegistry(100, 300, store, NodeProbe.adminToken())
+    var request = NodeCodec.register("retry-node", "process", "", store.issue("retry-node").getToken())
+    var first = registry.register(request)
+    var session = NodeCodec.session(first.payload).getSessionId()
+    var original = NodeCodec.nodeMessage(registry.getNode(NodeCodec.get("retry-node")).payload).getLastSeenUnixMs()
+    time.sleep(100)
+    assert(NodeCodec.session(registry.register(request).payload).getSessionId() == session)
+    assert(NodeCodec.nodeMessage(registry.getNode(NodeCodec.get("retry-node")).payload).getLastSeenUnixMs() == original)
+    time.sleep(250)
+    assert(NodeCodec.nodeMessage(registry.getNode(NodeCodec.get("retry-node")).payload).getStatusValue() == 2)
+}
+
+test "worker retries before CP startup then rejoins after a partition and CP restart", "integration" {
+    var fixture = EtcdFixture.start()
+    var publicPort = NodeProxy.freePort()
+    var proxy = new NodeProxy(publicPort)
+    var path = NodeProbe.storePath()
+    var store = new EnrollmentStore(path, 60000L)
+    var token = store.issue("worker-01").getToken()
+    var worker = WorkerAgent(grpcPlaintext("127.0.0.1", proxy.port()), "worker-01", "remote-machine", token, 200L, 100, 400)
+    var first = Box(EtcdService(grpcPlaintext("127.0.0.1", fixture.port()), "first", "/config", 100L),
+        0, publicPort, 100, NodeRegistry(100, 600, store, NodeProbe.adminToken()))
+    var second = Box(EtcdService(grpcPlaintext("127.0.0.1", fixture.port()), "second", "/config", 100L),
+        0, publicPort, 100, NodeRegistry(100, 600, new EnrollmentStore(path, 60000L), NodeProbe.adminToken()))
+    var probe = new NodeProbe(publicPort)
+    // The worker starts before any CP exists. Keep spawn outside try/finally.
+    spawn worker.run()
+    try {
+        time.sleep(300)
+        first.start()
+        assert(probe.awaitState("worker-01", true, true), "agent connects when CP starts")
+        var instance = probe.get("worker-01").getInstanceId()
+        proxy.partition(true)
+        assert(probe.awaitState("worker-01", false, true), "partition expires a live agent without stopping CP")
+        proxy.partition(false)
+        assert(probe.awaitState("worker-01", true, true), "agent renews an expired session automatically")
+        assert(probe.get("worker-01").getInstanceId() == instance)
+        first.close()
+        time.sleep(300)
+        second.start()
+        assert(probe.awaitState("worker-01", true, true), "agent repopulates a restarted CP")
+        assert(probe.get("worker-01").getInstanceId() == instance)
+        worker.close()
+        assert(probe.awaitState("worker-01", false, true), "stopped worker becomes Offline")
+        var seen = probe.get("worker-01").getLastSeenUnixMs()
+        time.sleep(200)
+        assert(probe.get("worker-01").getLastSeenUnixMs() == seen, "closed worker stops reports and retries")
+    } finally {
+        worker.close()
+        probe.close()
+        first.close()
+        second.close()
+        proxy.close()
+        fixture.close()
+    }
+}
+
+test "worker retry delays grow to a bound and shutdown is idempotent" {
+    var proxy = new NodeProxy(NodeProxy.freePort())
+    proxy.partition(true)
+    var worker = WorkerAgent(grpcPlaintext("127.0.0.1", proxy.port()), "retry-test", "", Tokens.generate(), 200L, 100, 400)
+    try {
+        assert(worker.step() == 100)
+        assert(worker.step() == 200)
+        assert(worker.step() == 400)
+        assert(worker.step() == 400)
+    } finally {
+        worker.close()
+        proxy.close()
+    }
+    worker.close()
+}
+
+test "invalid membership timings are rejected before serving" {
+    for (var timeout in listOf(100, 299, 3600001)) {
+        var rejected = false
+        try { var ignored = NodeRegistry(100, timeout, NodeProbe.store(60000L), NodeProbe.adminToken()) } catch (String error) { rejected = true }
+        assert(rejected)
+    }
+}
+
+test "administrative approval and a node-bound token are required before workers join", "integration" {
+    var boxFixture = EtcdFixture.start()
+    var path = NodeProbe.storePath()
+    var registry = NodeRegistry(100, 600, new EnrollmentStore(path, 60000L), NodeProbe.adminToken())
+    var box = Box(EtcdService(grpcPlaintext("127.0.0.1", boxFixture.port()), "enrollment", "/config", 100L),
+        0, 0, 100, registry)
+    box.start()
+    var probe = new NodeProbe(box.port())
+    var raw = grpcPlaintext("127.0.0.1", box.port())
+    try {
+        var issuance = "enois.control.v1.Enrollment/RegisterWorker"
+        var registration = "enois.control.v1.NodeRegistry/Register"
+        assert(raw.unary(issuance, NodeCodec.enroll("approved", "")).code == 16)
+        assert(raw.unary(issuance, NodeCodec.enroll("approved", Tokens.generate())).code == 16)
+        assert(raw.unary(issuance, NodeProbe.malformedPayload()).code == 3)
+        assert(raw.unary(issuance, NodeCodec.enroll("invalid/id", NodeProbe.adminToken())).code == 3)
+        assert(raw.unary(registration, NodeCodec.register("approved", "process", "", "")).code == 16)
+        assert(raw.unary(registration, NodeCodec.register("approved", "process", "", Tokens.generate())).code == 16)
+        assert(probe.list().getNodesCount() == 0)
+
+        var grant = probe.enroll("approved", NodeProbe.adminToken())
+        var token = grant.getToken()
+        assert(Tokens.validShape(token))
+        assert(grant.getExpiresUnixMs() > 0L)
+        assert(NodeProbe.privateHashesOnly(path, token), "store contains only hashes and has owner-only permissions")
+        assert(probe.list().getNodesCount() == 0, "pre-registration is separate from Online membership")
+        assert(raw.unary(registration, NodeCodec.register("another-node", "process", "", token)).code == 16)
+        var joined = probe.register("approved", "process", "", token)
+        probe.heartbeat("approved", joined.getSessionId(), true, "agent running")
+        var seen = probe.get("approved").getLastSeenUnixMs()
+        assert(raw.unary(registration, NodeCodec.register("approved", "process", "", "")).code == 16,
+            "even idempotent registration retries require a valid token")
+        assert(probe.get("approved").getLastSeenUnixMs() == seen)
+
+        var replacement = probe.enroll("approved", NodeProbe.adminToken()).getToken()
+        assert(replacement != token)
+        assert(raw.unary(registration, NodeCodec.register("approved", "intruder", "", token)).code == 16)
+        assert(probe.get("approved").getInstanceId() == "process", "invalid credentials cannot replace a worker")
+        assert(probe.register("approved", "new-process", "", replacement).getSessionId() != joined.getSessionId())
+        assert(probe.get("approved").getInstanceId() == "new-process")
+    } finally {
+        raw.close()
+        probe.close()
+        box.close()
+        boxFixture.close()
+    }
+}
+
+test "worker tokens survive CP reload but expire before further registration" {
+    var path = NodeProbe.storePath()
+    var store = new EnrollmentStore(path, 200L)
+    var token = store.issue("approved").getToken()
+    var restored = new EnrollmentStore(path, 60000L)
+    assert(restored.valid("approved", token), "CP reload preserves approval")
+    assert(!restored.valid("different", token))
+    var registry = NodeRegistry(100, 600, restored, NodeProbe.adminToken())
+    var request = NodeCodec.register("approved", "process", "", token)
+    assert(registry.register(request).ok())
+    time.sleep(250)
+    assert(!restored.valid("approved", token))
+    assert(registry.register(request).code == 16, "expiry is checked before returning a live session")
+    assert(NodeCodec.nodeMessage(registry.getNode(NodeCodec.get("approved")).payload).getInstanceId() == "process")
+}
+
+test "corrupt enrollment state and missing worker credentials fail closed" {
+    var path = NodeProbe.storePath()
+    NodeProbe.corruptStore(path)
+    var rejected = false
+    try { var ignored = new EnrollmentStore(path, 60000L) } catch (String error) { rejected = true }
+    assert(rejected)
+    var client = grpcPlaintext("127.0.0.1", NodeProxy.freePort())
+    try {
+        var missing = false
+        try { var ignored = WorkerAgent(client, "worker", "", "", 100L, 100, 400) } catch (String error) {
+            missing = error.startsWith("ENROLL001:")
+        }
+        assert(missing)
+    } finally {
+        client.close()
+    }
+}

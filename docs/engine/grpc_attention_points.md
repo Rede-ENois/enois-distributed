@@ -110,6 +110,9 @@ also apply to application code and module extensions:
   Java shims. Kof lambdas do not adapt safely to foreign SAM parameters at runtime.
 - Java generic calls can require explicit `as Object` and `as Byte[]` casts;
   preserve the working casts in the module when refactoring.
+- `catch (String error)` catches Java runtime exceptions, not checked exceptions.
+  Codecs must wrap checked protobuf parsing failures as runtime exceptions if
+  Kof handlers need to map malformed requests to an application gRPC status.
 
 Further compiler constraints are recorded in [AGENTS.md](../../AGENTS.md).
 
