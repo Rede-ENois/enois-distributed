@@ -2,7 +2,7 @@ package box
 
 import box.EtcdService
 import box.ProtoCodec
-import internal.control.NodeRegistry
+import internal.control.registry.NodeRegistry
 import engine.grpc
 import engine.grpc.GrpcServer
 import engine.grpc.GrpcLoadBalancer

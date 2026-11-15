@@ -1,0 +1,24 @@
+package internal.control
+
+import java.lang.Character
+
+// Shared wire-contract validation for the CP registry and worker agent.
+void validateNodeId(String value) {
+    if (value.length < 1 || value.length > 128) { throw "NODE001: invalid ID length" }
+    for (var i = 0; i < value.length; i++) {
+        var c = value.charAt(i)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+            throw "NODE001: IDs require ASCII letters, digits, dot, dash or underscore"
+        }
+    }
+}
+
+void validateNodeText(String value, Int limit) {
+    if (value.length > limit) { throw "NODE001: text too long" }
+    for (var i = 0; i < value.length; i++) {
+        if (Character.isISOControl(value.charAt(i) as Int)) {
+            throw "NODE001: text must not contain control characters"
+        }
+    }
+}

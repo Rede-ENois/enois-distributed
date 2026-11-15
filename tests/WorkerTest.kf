@@ -1,7 +1,7 @@
 import box.Box
 import box.EtcdService
 import box.testing.EtcdFixture
-import internal.control.NodeRegistry
+import internal.control.registry.NodeRegistry
 import internal.control.NodeCodec
 import internal.control.testing.NodeProbe
 import internal.control.testing.NodeProxy

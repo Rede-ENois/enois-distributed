@@ -113,11 +113,17 @@ routing needed in M2–M3.
 
 ## Implementation layout
 
-Worker membership lives in `src/internal/control` (package `internal.control`),
-and the agent in `src/internal/worker` (package `internal.worker`). Java codecs
-mirror the internal packages under `src/interop/internal`; Java membership test
-fixtures live under `tests/interop/internal/control/testing`. The reusable gRPC
-JDK token/credential persistence helpers live under `src/interop/internal/security`.
+Worker membership lives in `src/internal/control/registry` (package
+`internal.control.registry`), and the agent in `src/internal/worker` (package
+`internal.worker`). Shared ID/text validation lives in
+`src/internal/control/NodeValidation.kf` (package `internal.control`). The
+`coordinator`, `reconciler`, and `routing` directories under `internal/control`
+reserve later control-plane components.
+
+Java codecs remain in `src/interop/internal/control` for the shared control
+protocols; Java API test fixtures live under
+`tests/interop/internal/control/testing`. JDK token/credential persistence helpers
+live under `src/interop/internal/security`.
 The engine stays under `src/engine/grpc`, and M0 control-plane bootstrap under `src/box`.
 
 `apps/enois-cp`, `apps/enoisctl`, and `apps/enois-worker` are separate executable modules;

@@ -28,10 +28,13 @@ probe falsifies one, update this file.
   the CP destination used by workers/CLI), `WORKER_*`, and `ETCD_*`. The M0
   `box` source/wire namespace is legacy bootstrap code, not another node role.
 
-- Shared implementation packages match their paths: `internal.control` lives
-  in `src/internal/control`, and `internal.worker` in `src/internal/worker`.
-  Java helpers mirror those packages under `src/interop/internal`; Java test
-  fixtures mirror them under `tests/interop/internal` with a `testing` suffix.
+- Shared implementation packages match their paths: registry types use
+  `internal.control.registry` in `src/internal/control/registry`; shared ID/text
+  validation lives in `internal.control` in `src/internal/control/NodeValidation.kf`.
+  The worker uses `internal.worker` in `src/internal/worker`.
+  Java helpers follow their own package paths under `src/interop/internal`.
+  Shared control codecs use `internal.control`; control API fixtures use
+  `internal.control.testing` under `tests/interop/internal/control/testing`.
   Keep the generated protobuf package `control.protocol` and gRPC wire names
   independent from implementation package moves. `src/api`, `src/cmd`, and
   the remaining internal component directories are reserved for later work.

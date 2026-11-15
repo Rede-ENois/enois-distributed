@@ -169,10 +169,12 @@ para entregá-los.
 
 Os pontos de entrada dos executáveis ficam em `apps/enois-cp`, `apps/enois-worker`
 e `apps/enoisctl`. O código Kof compartilhado fica em `src`: o módulo gRPC em
-`engine/grpc`, o gerenciamento dos nós em `internal/control` e o agente em
-`internal/worker`. Pequenos componentes Java em `src/interop` cuidam da
-interoperabilidade, dos codecs protobuf e do armazenamento das credenciais.
-Os contratos de comunicação ficam em `proto`, e os testes, em `tests`.
+`engine/grpc`, o gerenciamento dos nós em `internal/control/registry` e o agente em
+`internal/worker`. A validação de IDs e textos compartilhada pelo CP e pelo worker
+fica em `internal/control/NodeValidation.kf`. Pequenos componentes Java em
+`src/interop` cuidam da interoperabilidade, dos codecs protobuf e do armazenamento
+das credenciais. Os contratos de comunicação ficam em `proto`, e os testes, em
+`tests`.
 
 Execute a suíte completa com:
 

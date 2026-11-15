@@ -1,4 +1,4 @@
-package internal.control
+package internal.control.registry
 
 // Immutable entry, replaced under the registry lock. nanoTime drives expiry;
 // Unix milliseconds are display-only and come exclusively from the server.

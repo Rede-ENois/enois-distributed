@@ -5,7 +5,7 @@ import box.EtcdService
 import box.ProtoCodec
 import box.testing.EtcdFixture
 import box.testing.BoxProbe
-import internal.control.NodeRegistry
+import internal.control.registry.NodeRegistry
 import internal.control.testing.NodeProbe
 import engine.grpc
 import kof.time

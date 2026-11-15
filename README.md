@@ -161,10 +161,11 @@ them.
 
 Executable entry points live in `apps/enois-cp`, `apps/enois-worker`, and
 `apps/enoisctl`. Shared Kof code lives in `src`: the gRPC engine under
-`engine/grpc`, membership under `internal/control`, and the agent under
-`internal/worker`. Small Java helpers under `src/interop` handle interoperability,
-protobuf codecs, and credential storage. Wire schemas live in `proto`, and tests
-in `tests`.
+`engine/grpc`, membership under `internal/control/registry`, and the agent under
+`internal/worker`. ID/text validation shared by the CP and worker lives in
+`internal/control/NodeValidation.kf`. Small Java helpers under `src/interop` handle
+interoperability, protobuf codecs, and credential storage. Wire schemas live in
+`proto`, and tests in `tests`.
 
 Run the complete suite with:
 

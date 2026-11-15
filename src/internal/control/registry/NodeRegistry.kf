@@ -1,12 +1,12 @@
-package internal.control
+package internal.control.registry
 
-import internal.control.NodeSession
+import internal.control.registry.NodeSession
+import internal.control
 import internal.control.NodeCodec
 import internal.control.NodeListCodec
 import internal.security.EnrollmentStore
 import internal.security.Tokens
 import engine.grpc.GrpcResponse
-import java.lang.Character
 import java.lang.System
 import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
@@ -174,22 +174,3 @@ class NodeRegistry {
     }
 }
 
-void validateNodeId(String value) {
-    if (value.length < 1 || value.length > 128) { throw "NODE001: invalid ID length" }
-    for (var i = 0; i < value.length; i++) {
-        var c = value.charAt(i)
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
-            throw "NODE001: IDs require ASCII letters, digits, dot, dash or underscore"
-        }
-    }
-}
-
-void validateNodeText(String value, Int limit) {
-    if (value.length > limit) { throw "NODE001: text too long" }
-    for (var i = 0; i < value.length; i++) {
-        if (Character.isISOControl(value.charAt(i) as Int)) {
-            throw "NODE001: text must not contain control characters"
-        }
-    }
-}

@@ -3,7 +3,7 @@ import box.Box
 import box.BoxShutdown
 import box.EtcdService
 import box.Environment
-import internal.control.NodeRegistry
+import internal.control.registry.NodeRegistry
 import internal.security.EnrollmentStore
 import internal.security.Tokens
 import java.lang.Runtime
