@@ -1,0 +1,83 @@
+syntax = "proto3";
+package enois.control.v1;
+option java_package = "control.protocol";
+option java_multiple_files = true;
+
+service ControlCluster {
+  rpc RegisterControlPlane(RegisterControlPlaneRequest) returns (ControlPlaneToken);
+  rpc PrepareJoin(JoinControlPlaneRequest) returns (ControlPlaneJoinPlan);
+  rpc Promote(JoinControlPlaneRequest) returns (ControlPlaneJoinPlan);
+  rpc ListControlPlanes(ControlClusterRequest) returns (ControlClusterState);
+}
+message RegisterControlPlaneRequest {
+  string node_id = 1;
+  string cp_endpoint = 2;
+  string etcd_client_endpoint = 3;
+  string etcd_peer_endpoint = 4;
+  string admin_token = 5;
+}
+message ControlPlaneToken { string token = 1; int64 expires_unix_ms = 2; string cluster_id = 3; }
+message JoinControlPlaneRequest {
+  string node_id = 1;
+  string token = 2;
+  string admin_token_hash = 3; // Configuration consistency check, not an admission credential.
+}
+message ControlClusterRequest { string admin_token = 1; }
+enum ControlPlanePhase {
+  CP_PHASE_UNSPECIFIED = 0;
+  APPROVED = 1;
+  ADDING = 2;
+  LEARNER = 3;
+  ETCD_READY = 4;
+  ACTIVE = 5;
+}
+message ControlPlaneRecord {
+  string node_id = 1;
+  string cp_endpoint = 2;
+  string etcd_client_endpoint = 3;
+  string etcd_peer_endpoint = 4;
+  string member_id = 5;
+  ControlPlanePhase phase = 6;
+  // Private persisted fields; stripped by ListControlPlanes.
+  string token_hash = 7;
+  int64 token_expires_unix_ms = 8;
+}
+message ControlClusterState {
+  string cluster_id = 1;
+  string etcd_cluster_id = 2;
+  repeated ControlPlaneRecord nodes = 3;
+  string active_join_node_id = 4;
+  string admin_token_hash = 5; // Private cluster configuration fingerprint.
+}
+message ControlPlaneJoinPlan {
+  string cluster_id = 1;
+  string etcd_cluster_id = 2;
+  string member_id = 3;
+  string initial_cluster = 4;
+  string cp_endpoint = 5;
+  string etcd_client_endpoint = 6;
+  string etcd_peer_endpoint = 7;
+  repeated string seed_endpoints = 8;
+}
+// Local restart journal. Pending join credentials are removed after activation.
+message LocalControlPlaneState {
+  int32 version = 1;
+  string node_id = 2;
+  string cp_endpoint = 3;
+  string etcd_client_endpoint = 4;
+  string etcd_peer_endpoint = 5;
+  string listen_client_endpoint = 6;
+  string listen_peer_endpoint = 7;
+  int32 backend_port = 8;
+  bool bootstrap = 9;
+  string bootstrap_token = 10;
+  string join_token = 11;
+  repeated string seed_endpoints = 12;
+  string cluster_id = 13;
+  string etcd_cluster_id = 14;
+  string member_id = 15;
+  string initial_cluster = 16;
+  bool complete = 17;
+  bool data_initialized = 18;
+}
+message StoredWorkerGrant { string token_hash = 1; int64 expires_unix_ms = 2; }

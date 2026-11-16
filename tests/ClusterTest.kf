@@ -1,0 +1,78 @@
+import box.testing.EtcdFixture
+import internal.control.registry.NodeRegistry
+import internal.control.coordinator.EtcdKV
+import internal.control.coordinator.ProvisioningProbe
+import internal.control.coordinator.ServiceProbe
+import internal.security.EtcdEnrollmentStore
+import internal.security.WorkerCredentials
+import internal.security.Tokens
+import internal.control.NodeCodec
+import internal.control.testing.NodeProbe
+import engine.grpc
+import engine.grpc.GrpcResponse
+
+test "system service installation enables boot, waits for readiness, and reuses active nodes", "integration" {
+    ServiceProbe.installation()
+}
+
+test "system services resume pending CP joins without exposing credentials", "integration" {
+    ServiceProbe.joining()
+}
+
+test "service failures retain node state and refuse unrelated services and etcd listeners", "integration" {
+    ServiceProbe.failures()
+}
+
+test "service setup requires root and configuration quoting preserves literal values", "integration" {
+    ServiceProbe.privilegeAndEscaping()
+}
+
+test "managed init generates private credentials and restarts retain them", "integration" {
+    ProvisioningProbe.credentials()
+}
+
+test "etcd provisioning verifies downloads, retries, reuses installs, and rejects corruption", "integration" {
+    ProvisioningProbe.installation()
+}
+
+test "cluster worker credentials are shared, node-bound, and replace old approvals", "integration" {
+    var fixture = EtcdFixture.start()
+    var first = grpcPlaintext("127.0.0.1", fixture.port())
+    var second = grpcPlaintext("127.0.0.1", fixture.port())
+    var issuer = EtcdEnrollmentStore(EtcdKV(first, 1000L, ""), 60000L)
+    var verifier = EtcdEnrollmentStore(EtcdKV(second, 1000L, ""), 60000L)
+    try {
+        var token = issuer.issue("worker-01").getToken()
+        assert(verifier.valid("worker-01", token))
+        assert(!verifier.valid("different-node", token))
+        assert(!verifier.valid("worker-01", Tokens.generate()))
+        var replacement = verifier.issue("worker-01").getToken()
+        assert(!issuer.valid("worker-01", token))
+        assert(issuer.valid("worker-01", replacement))
+        var registry = NodeRegistry(100, 600, verifier as WorkerCredentials, NodeProbe.adminToken())
+        fixture.failRange(true)
+        assert(registry.register(NodeCodec.register("worker-01", "process", "", replacement)).code == 14,
+            "credential-store outage fails closed without treating it as an invalid token")
+        fixture.failRange(false)
+        assert(registry.register(NodeCodec.register("worker-01", "process", "", replacement)).ok())
+    } finally {
+        first.close()
+        second.close()
+        fixture.close()
+    }
+}
+
+test "FAILED_PRECONDITION survives the gRPC client status mapping", "integration" {
+    var server = grpcServerPlaintext(0)
+    server.handleResponse("enois.testing.Cluster/NotReady", (request: Byte[]) -> GrpcResponse(9, "learner not ready", new Byte[0]))
+    server.start()
+    var client = grpcPlaintext("127.0.0.1", server.port())
+    try {
+        var reply = client.unary("enois.testing.Cluster/NotReady", new Byte[0])
+        assert(reply.code == 9)
+        assert(reply.description == "learner not ready")
+    } finally {
+        client.close()
+        server.close()
+    }
+}

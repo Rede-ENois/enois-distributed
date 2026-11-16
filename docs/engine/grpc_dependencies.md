@@ -58,6 +58,8 @@ and embedded JDK; it does not select the compiler executable.
 | --- | --- |
 | `target/classes` | Java engine shims, application codecs, generated protobuf messages |
 | `target/enois-cp`, `target/enoisctl`, `target/enois-worker` | Separate executable modules with shared Kof dependencies |
+| `target/enois` | Runnable distribution with jars, launchers, and a bundled JVM |
+| `dist` | Versioned executable archives and SHA-256 checksums |
 | `target/kof` | Compiled Kof sources, including `engine/grpc` |
 | `target/classpath.txt` | Resolved runtime dependency jars |
 | `target/test-classes` | Java integration fixtures |
@@ -74,6 +76,10 @@ After moving or deleting Java sources, run
 The included executables use `scripts/enois-cp`, `scripts/enoisctl`, and
 `scripts/enois-worker`, each built as a separate module under `apps`. Keep shared
 `src` free of entry points when building these applications.
+
+These source launchers execute the prebuilt `target/enois/bin/` tree without
+looking up Kof or Maven. For downloaded archives and automatic GitHub releases,
+see the [release guide](../releases.md).
 
 For a standalone engine example, put an application entry point at `src/Main.kf`
 as shown in the [usage guide](grpc_usage.md), then compile only the shared root.
@@ -124,7 +130,9 @@ runner. `kof check` alone cannot validate bytecode lowering or Java interop.
 The same runner includes [BoxTest.kf](../../tests/BoxTest.kf) for the M0 etcd
 service/API and [WorkerTest.kf](../../tests/WorkerTest.kf) for M1 membership,
 session expiry/fencing, registration concurrency, partitions, backoff, and CP
-restart. See the [worker guide](../workers.md).
+restart. [ClusterTest.kf](../../tests/ClusterTest.kf) verifies shared credentials
+and standard code 9 mapping. See the [worker guide](../workers.md) and the
+[managed cluster test](../../scripts/test-cluster.sh) for real bootstrap/join recovery.
 
 Tests need permission to bind loopback ports. Generated certificates under
 `target/test-certs` are fixtures for local tests, not deployed identities.

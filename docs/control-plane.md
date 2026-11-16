@@ -10,6 +10,25 @@ These connectivity checks were completed in M0. M1 adds a separate NodeRegistry
 service and worker agent; see the [worker guide](workers.md) for joining,
 inspection, session semantics, and reconnects. The [plan](planning/plan.md) defines scope.
 
+## Choose a lifecycle
+
+For a CP that creates and supervises its own etcd member, run `enois-cp init` or
+`enois-cp join` as root. They install a systemd service that runs in the background
+and starts at boot; see the [service guide](services.md). The [cluster guide](clusters.md) covers
+bootstrap, separate CP token approval, learner promotion, and interrupted-join
+recovery. `init` generates a private shared administrator token; managed commands
+download and verify a node-local etcd release unless `ETCD_BIN` is supplied.
+`enoisctl register-cp` approves a CP node; `enoisctl cp-nodes` inspects
+managed membership. Three etcd voters are needed to tolerate one member failure.
+
+The no-argument `enois-cp` command and the external-etcd examples below retain the
+standalone M0/M1 lifecycle. Worker credential hashes use `CP_ENROLLMENT_FILE` in
+standalone mode and etcd in managed clusters. Keep the same `CP_ADMIN_TOKEN` on
+all managed CP nodes; init saves it in `CP_STATE_DIR/admin.token`, and restarts
+and the local administration CLI reuse it. Worker sessions remain local to each CP.
+Use `systemctl` for installed-node restarts. `start --foreground` runs an explicit
+diagnostic process; stop the service first when using its saved state.
+
 ## Executable and configuration names
 
 | Earlier development name | Current executable | Role |
@@ -34,7 +53,8 @@ not executable or node roles. Worker membership uses NodeRegistry.
 ## Build
 
 Install Kof 0.7.0, Maven 3.9+, and JDK 21+ for Maven. The launchers use Kof's
-embedded JDK when available. Build from the repository root:
+bundled Java runtime after building. Prebuilt Linux x86_64 applications need no
+toolchain; see the [release guide](releases.md). Build from the repository root:
 
 ```sh
 ./scripts/build.sh
@@ -52,8 +72,9 @@ Maven generates protobuf messages from [`proto/`](../proto) before compiling
 Java codecs. Each Kof executable has its own module and output directory:
 `apps/enois-cp` → `target/enois-cp`, `apps/enoisctl` → `target/enoisctl`, and
 `apps/enois-worker` → `target/enois-worker`. Shared library
-sources remain under `src`, built into `target/kof`. The launchers assemble
-the runtime classpath; no global installation is required. For Linux ARM64,
+sources remain under `src`, built into `target/kof`. The build assembles
+the executable tree under `target/enois/`, with bundled dependency jars and Java.
+The source launchers execute that tree without consulting Kof or Maven. For Linux ARM64,
 set `MVN` to a wrapper passing `-Dprotoc.platform=linux-aarch_64` to Maven.
 
 ## Start etcd and the control plane
@@ -79,7 +100,7 @@ CP_ADMIN_TOKEN='<administrator credential, at least 32 characters>' \
 ```
 
 The default public port is **50051** and the backend port is **50052**.
-The balancer forwards the three M0 Box methods, four M1 NodeRegistry
+In standalone mode, the balancer forwards the three M0 Box methods, four M1 NodeRegistry
 methods, and administrative Enrollment/RegisterWorker to the local backend. For multiple
 control-plane processes on one machine, assign different public ports, backend ports, and node IDs.
 Ctrl+C or SIGTERM closes the balancer, backend server, and etcd channel and
@@ -177,12 +198,12 @@ Offline records; see the [worker guide](workers.md) for status semantics.
 | `ETCD_ENDPOINT` | `http://127.0.0.1:2379` | One etcd v3 endpoint, explicit scheme and port |
 | `ETCD_CA_PEM` | empty | Optional CA bundle for an HTTPS etcd endpoint; otherwise system trust |
 | `ETCD_TIMEOUT_MS` | `1000` | Deadline per etcd RPC, 1–60000 ms |
-| `CP_ADMIN_TOKEN` | required | Administrator credential for issuing worker tokens; 32–1024 characters |
-| `CP_ENROLLMENT_FILE` | `var/enois-cp/workers.properties` | Persisted token hashes and expiry; preserve across CP restarts |
+| `CP_ADMIN_TOKEN` | required in standalone mode | Administrator credential, 32–1024 characters; managed init generates and saves it |
+| `CP_ENROLLMENT_FILE` | `var/enois-cp/workers.properties` | Standalone token hashes/expiry; managed mode stores these in etcd |
 | `CP_TOKEN_TTL_MS` | `86400000` | Newly issued token validity, 1000–604800000 ms |
 | `CP_NODE_ID` | `cp-01` | Nonempty node ID without `/`; use a unique ID per CP node |
 | `CP_ETCD_KEY` | `/enois/config/message` | Exact UTF-8 key to serve; must differ from this node's heartbeat key |
-| `CP_PORT` | `50051` | Public balancer port, 0–65535; 0 chooses a free port |
+| `CP_PORT` | `50051` | Public balancer port; standalone allows 0, managed mode requires a fixed advertised port |
 | `CP_BACKEND_PORT` | `50052` | Backend port, 0–65535; 0 chooses a free port |
 | `CP_POLL_INTERVAL_MS` | `2000` | Delay between attempts, 100–3600000 ms |
 | `CP_HEARTBEAT_INTERVAL_MS` | `1000` | Worker heartbeat interval, 100–60000 ms |
@@ -190,15 +211,18 @@ Offline records; see the [worker guide](workers.md) for status semantics.
 | `CP_ENDPOINT` | `http://127.0.0.1:50051` | Client destination, explicit scheme and port |
 | `CP_CA_PEM` | empty | Optional client CA bundle for an HTTPS destination |
 | `CP_TIMEOUT_MS` | `3000` | Client RPC deadline, 1–60000 ms |
-| `KOF`, `MVN`, `KOF_ROOT` | toolchain defaults | Build/runtime tool locations |
+| `KOF`, `MVN`, `KOF_ROOT` | toolchain defaults | Build/test tool locations; not used by packaged executables |
 
 The control-plane node starts plaintext API and balancer listeners on the transport's
 default interfaces. Run on a trusted development network. The etcd connection
 supports plaintext or server-authenticated TLS; etcd authentication and client
 certificates, API TLS/peer-identity configuration, multiple etcd endpoints,
 and streaming watches are future work. M0 Configure/Register remain no-ops;
-M1 worker membership requires a CP-issued token and continues during etcd outages.
-Token issuance requires `CP_ADMIN_TOKEN`; inspection remains accessible on the
+Standalone M1 admission uses the local token file and continues during etcd
+outages. In managed mode, token issuance/validation requires etcd quorum; existing
+local worker heartbeat sessions do not write to etcd.
+Token issuance requires the administrator credential, supplied explicitly or read
+from a managed node's saved file; worker inspection remains accessible on the
 trusted network. These bearer credentials travel in RPC payloads because the
 current engine does not expose caller metadata to handlers.
 

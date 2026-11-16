@@ -1,0 +1,178 @@
+package internal.control.coordinator
+
+import internal.control.coordinator.LocalNodeConfig
+import internal.control.coordinator.ManagedEtcd
+import internal.control.coordinator.EtcdKV
+import internal.control.coordinator.EtcdCodec
+import internal.control.coordinator.ClusterCodec
+import internal.control.coordinator.ClusterCoordinator
+import internal.control.coordinator.SystemService
+import internal.control.registry.NodeRegistry
+import internal.security.EtcdEnrollmentStore
+import internal.security.WorkerCredentials
+import internal.security.Tokens
+import engine.grpc.GrpcClient
+import engine.grpc.GrpcResponse
+import box
+import box.Box
+import box.EtcdService
+import java.lang.System
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+// init/join/start share one resumable lifecycle. The node journal is private and
+// locked; cluster membership changes are fenced by the etcd coordinator state.
+class ClusterNode {
+    private LocalNodeConfig config
+    private ManagedEtcd managed
+    private GrpcClient client
+    private Box box
+    private EtcdService etcd
+    private String adminToken
+    private Long tokenTtl
+    private Long timeoutMs
+    private Int pollMs
+    private Int heartbeatMs
+    private Int offlineMs
+    private Int joinTimeoutMs
+    private AtomicBoolean closed
+    private CountDownLatch stopped
+    private Bool learner
+
+    public constructor(LocalNodeConfig config, String adminToken, Long tokenTtl, Long timeoutMs,
+                       Int pollMs, Int heartbeatMs, Int offlineMs, Int joinTimeoutMs) {
+        this.config = config
+        this.managed = new ManagedEtcd(config)
+        this.client = boxConnection(config.localClient(), "")
+        this.adminToken = adminToken
+        this.tokenTtl = tokenTtl
+        this.timeoutMs = timeoutMs
+        this.pollMs = pollMs
+        this.heartbeatMs = heartbeatMs
+        this.offlineMs = offlineMs
+        this.joinTimeoutMs = joinTimeoutMs
+        this.closed = new AtomicBoolean(false)
+        this.stopped = new CountDownLatch(1)
+        this.learner = false
+    }
+
+    public void run() {
+        this.config.prepareEtcd() // Finish installation before membership changes or CP listeners.
+        if (!this.config.hasPlan()) {
+            this.config.plan(ClusterCodec.planMessage(this.seed("PrepareJoin")))
+        }
+        this.managed.start()
+        this.waitForEtcd()
+        var kv = EtcdKV(this.client, this.timeoutMs, this.config.etcdId())
+        if (this.config.bootstrap()) { this.bootstrap(kv) }
+        var coordinator = ClusterCoordinator(kv, this.adminToken, this.tokenTtl, this.config.clusterId(), this.config.etcdId())
+        var credentials = EtcdEnrollmentStore(kv, this.tokenTtl)
+        var registry = NodeRegistry(this.heartbeatMs, this.offlineMs, credentials as WorkerCredentials, this.adminToken)
+        this.etcd = EtcdService(this.client, this.config.nodeId(), "/enois/config/message", this.timeoutMs)
+        this.box = Box(this.etcd, this.config.backendPort(), this.config.port(), this.pollMs, registry)
+        this.box.cluster(coordinator)
+        this.box.start() // Bind both CP listeners before any learner promotion.
+        if (!this.config.bootstrap() && this.learner) {
+            var plan = this.seed("Promote")
+            if (plan.length > 0) { this.config.plan(ClusterCodec.planMessage(plan)) }
+        }
+        coordinator.markActive(this.config.nodeId(), this.config.memberId())
+        this.config.completed()
+        SystemService.ready()
+        println("enois-cp: node " + this.config.nodeId() + " ACTIVE in cluster " + this.config.clusterId() +
+            " (etcd member " + this.config.memberId() + "), API " + this.config.cp())
+        while (!this.stopped.await(this.pollMs as Long, TimeUnit.MILLISECONDS)) {
+            if (!this.managed.alive()) {
+                println("enois-cp: restarting local etcd for " + this.config.nodeId())
+                try { this.managed.start() } catch (String error) {
+                    if (!this.closed.get()) { println("enois-cp: local etcd restart failed; inspect " + this.config.logPath()) }
+                    continue
+                }
+            }
+            this.etcd.poll()
+        }
+    }
+
+    private Byte[] seed(String method) {
+        var began = System.nanoTime()
+        var delay = 200
+        var last = GrpcResponse(14, "seed CP is unavailable", new Byte[0])
+        while (!this.closed.get() && System.nanoTime() - began < (this.joinTimeoutMs as Long) * 1000000L) {
+            for (var endpoint in this.config.seeds()) {
+                var seed = boxConnection(endpoint, "")
+                try {
+                    last = seed.unary("enois.control.v1.ControlCluster/" + method,
+                        ClusterCodec.joinRequest(this.config.nodeId(), this.config.token(), Tokens.hash(this.adminToken)), 3000L, mapOf<String, String>())
+                } finally { seed.close() }
+                if (last.ok()) { return last.payload }
+                // A promotion can commit after the reply is lost or its token expires.
+                // The saved local member identity and actual voter state are authoritative.
+                if (method == "Promote" && this.localVoting()) { return new Byte[0] }
+                if (last.code == 16 || last.code == 3 || last.code == 6 || last.code == 9 || last.code == 12 || last.code == 13) {
+                    throw "CLUSTER003: join rejected (" + last.code + "): " + last.description
+                }
+            }
+            println("enois-cp: " + method + " incomplete (" + last.code + "); retrying saved join")
+            if (this.stopped.await(delay as Long, TimeUnit.MILLISECONDS)) { break }
+            delay = delay * 2
+            if (delay > 3000) { delay = 3000 }
+        }
+        throw "CLUSTER003: join timed out or stopped; correct the cause and resume with enois-cp start"
+    }
+
+    private Bool localVoting() {
+        var status = this.client.unary("etcdserverpb.Maintenance/Status", new Byte[0], this.timeoutMs, mapOf<String, String>())
+        return status.ok() && EtcdCodec.statusReady(status.payload) && !EtcdCodec.statusLearner(status.payload) &&
+            EtcdCodec.statusCluster(status.payload) == this.config.etcdId() && EtcdCodec.statusMember(status.payload) == this.config.memberId()
+    }
+
+    private void waitForEtcd() {
+        var began = System.nanoTime()
+        while (!this.closed.get() && System.nanoTime() - began < (this.joinTimeoutMs as Long) * 1000000L) {
+            if (!this.managed.alive()) { throw "CLUSTER003: etcd exited; inspect the saved node's etcd.log and resume with start" }
+            if (!this.managed.ownsListeners()) {
+                if (this.stopped.await(200L, TimeUnit.MILLISECONDS)) { break }
+                continue
+            }
+            var status = this.client.unary("etcdserverpb.Maintenance/Status", new Byte[0], this.timeoutMs, mapOf<String, String>())
+            if (status.ok() && EtcdCodec.statusReady(status.payload)) {
+                if (!this.managed.ownsListeners()) { continue }
+                this.learner = EtcdCodec.statusLearner(status.payload)
+                this.config.observed(EtcdCodec.statusCluster(status.payload), EtcdCodec.statusMember(status.payload))
+                return
+            }
+            if (this.stopped.await(200L, TimeUnit.MILLISECONDS)) { break }
+        }
+        throw "CLUSTER003: local etcd readiness timed out; resume the saved node with start"
+    }
+
+    private void bootstrap(EtcdKV kv) {
+        for (var attempt = 0; attempt < 20; attempt++) {
+            var read = kv.read("/enois/cluster/state")
+            var state = ClusterCodec.state(read)
+            if (state.getClusterId().length > 0) {
+                if (state.getClusterId() != this.config.clusterId() || state.getEtcdClusterId() != this.config.etcdId()) {
+                    throw "CLUSTER002: bootstrap identity differs from saved etcd cluster"
+                }
+                return
+            }
+            if (this.config.complete()) { throw "CLUSTER002: cluster metadata is missing; restore it instead of reinitializing" }
+            var node = ClusterCodec.record(this.config.nodeId(), this.config.cp(), this.config.client(), this.config.peer(),
+                this.config.memberId(), 4, "", 0L)
+            if (kv.comparePut("/enois/cluster/state", 0L,
+                ClusterCodec.bootstrap(this.config.clusterId(), this.config.etcdId(), Tokens.hash(this.adminToken), node))) { return }
+        }
+        throw "CLUSTER_IO: bootstrap metadata update is busy; resume the same node"
+    }
+
+    void close() {
+        if (this.closed.compareAndSet(false, true)) {
+            this.stopped.countDown()
+            if (this.box != null) { this.box.close() }
+            this.client.close()
+            this.managed.close()
+            this.config.close()
+        }
+    }
+}

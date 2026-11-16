@@ -1,0 +1,214 @@
+package internal.control.coordinator
+
+import internal.control
+import internal.control.coordinator.EtcdKV
+import internal.control.coordinator.EtcdCodec
+import internal.control.coordinator.ClusterCodec
+import internal.security.Tokens
+import engine.grpc.GrpcResponse
+import box
+import java.lang.System
+
+// The etcd state revision fences concurrent coordinators. An active-join marker
+// is durable intent, not an expiring lock: an interrupted learner is resumed.
+class ClusterCoordinator {
+    private EtcdKV kv
+    private String adminToken
+    private Long ttlMs
+    private String clusterId
+    private String etcdId
+
+    public constructor(EtcdKV kv, String adminToken, Long ttlMs, String clusterId, String etcdId) {
+        Tokens.requireAdminToken(adminToken)
+        this.kv = kv
+        this.adminToken = adminToken
+        this.ttlMs = ttlMs
+        this.clusterId = clusterId
+        this.etcdId = etcdId
+    }
+
+    public GrpcResponse approve(Byte[] request) {
+        try { return this.approveCore(request) } catch (String error) { return clusterFailure(error) }
+    }
+    public GrpcResponse prepare(Byte[] request) {
+        try { return this.prepareCore(request) } catch (String error) { return clusterFailure(error) }
+    }
+    public GrpcResponse promote(Byte[] request) {
+        try { return this.promoteCore(request) } catch (String error) { return clusterFailure(error) }
+    }
+    public GrpcResponse list(Byte[] request) {
+        try {
+            if (!Tokens.matches(this.adminToken, ClusterCodec.admin(request))) { return clusterDenied() }
+            return GrpcResponse(0, "", ClusterCodec.publicState(ClusterCodec.state(this.read())))
+        } catch (String error) { return clusterFailure(error) }
+    }
+
+    private Byte[] read() {
+        var result = this.kv.read("/enois/cluster/state")
+        var state = ClusterCodec.state(result)
+        if (state.getClusterId() != this.clusterId || state.getEtcdClusterId() != this.etcdId) {
+            throw "CLUSTER002: cluster identity mismatch"
+        }
+        if (!Tokens.matchesHash(state.getAdminTokenHash(), this.adminToken)) { throw "CLUSTER002: CP_ADMIN_TOKEN differs from the cluster credential" }
+        return result
+    }
+
+    private GrpcResponse approveCore(Byte[] request) {
+        var message = ClusterCodec.approval(request)
+        if (!Tokens.matches(this.adminToken, message.getAdminToken())) { return clusterDenied() }
+        var nodeId = message.getNodeId()
+        validateNodeId(nodeId)
+        var cp = ClusterCodec.endpoint(message.getCpEndpoint())
+        var client = ClusterCodec.endpoint(message.getEtcdClientEndpoint())
+        var peer = ClusterCodec.endpoint(message.getEtcdPeerEndpoint())
+        if (cp == client || cp == peer || client == peer) { return GrpcResponse(3, "node endpoints must be distinct", new Byte[0]) }
+        var token = Tokens.generate()
+        var expiry = System.currentTimeMillis() + this.ttlMs
+        for (var attempt = 0; attempt < 20; attempt++) {
+            var read = this.read()
+            var state = ClusterCodec.state(read)
+            var current = ClusterCodec.node(state, nodeId)
+            var phase = 1
+            var memberId = ""
+            if (current != null) {
+                if (current.getPhaseValue() == 5) { return GrpcResponse(6, "control-plane node is already active", new Byte[0]) }
+                if (current.getCpEndpoint() != cp || current.getEtcdClientEndpoint() != client || current.getEtcdPeerEndpoint() != peer) {
+                    return GrpcResponse(6, "pending node identity/endpoints are immutable; resume its existing join", new Byte[0])
+                }
+                phase = current.getPhaseValue()
+                memberId = current.getMemberId()
+            }
+            for (var index = 0; index < state.getNodesCount(); index++) {
+                var other = state.getNodes(index)
+                if (other.getNodeId() != nodeId &&
+                    (other.getCpEndpoint() == cp || other.getCpEndpoint() == client || other.getCpEndpoint() == peer ||
+                     other.getEtcdClientEndpoint() == cp || other.getEtcdClientEndpoint() == client || other.getEtcdClientEndpoint() == peer ||
+                     other.getEtcdPeerEndpoint() == cp || other.getEtcdPeerEndpoint() == client || other.getEtcdPeerEndpoint() == peer)) {
+                    return GrpcResponse(6, "an endpoint is already assigned to another node", new Byte[0])
+                }
+            }
+            if (current == null && EtcdCodec.member(this.kv.members(), peer) != null) {
+                return GrpcResponse(6, "etcd peer already exists without this approval", new Byte[0])
+            }
+            var node = ClusterCodec.record(nodeId, cp, client, peer, memberId, phase, Tokens.hash(token), expiry)
+            if (this.kv.comparePut("/enois/cluster/state", EtcdCodec.revision(read), ClusterCodec.updated(state, node, state.getActiveJoinNodeId()))) {
+                return GrpcResponse(0, "", ClusterCodec.token(token, expiry, this.clusterId))
+            }
+        }
+        return clusterBusy()
+    }
+
+    private GrpcResponse prepareCore(Byte[] request) {
+        var message = ClusterCodec.join(request)
+        validateNodeId(message.getNodeId())
+        for (var attempt = 0; attempt < 20; attempt++) {
+            var read = this.read()
+            var state = ClusterCodec.state(read)
+            var node = ClusterCodec.node(state, message.getNodeId())
+            if (node == null) { return clusterDenied() }
+            if (!validControlToken(node.getTokenHash(), node.getTokenExpiresUnixMs(), message.getToken())) { return clusterDenied() }
+            if (message.getAdminTokenHash() != state.getAdminTokenHash()) { return GrpcResponse(9, "CP_ADMIN_TOKEN differs from cluster configuration", new Byte[0]) }
+            if (state.getActiveJoinNodeId().length > 0 && state.getActiveJoinNodeId() != node.getNodeId()) { return clusterBusy() }
+            if (node.getPhaseValue() == 1) {
+                var claimed = ClusterCodec.phase(node, "", 2)
+                if (!this.kv.comparePut("/enois/cluster/state", EtcdCodec.revision(read), ClusterCodec.updated(state, claimed, node.getNodeId()))) { continue }
+                continue // Durable intent must precede MemberAdd, including ambiguous failures.
+            }
+            var members = this.kv.members()
+            var member = EtcdCodec.member(members, node.getEtcdPeerEndpoint())
+            if (member == null) {
+                if (node.getMemberId().length > 0 || node.getPhaseValue() > 2) {
+                    return GrpcResponse(9, "previously assigned etcd member is missing; operator recovery required", new Byte[0])
+                }
+                this.kv.call("etcdserverpb.Cluster/MemberAdd", EtcdCodec.add(node.getEtcdPeerEndpoint()))
+                continue // Re-list after both successful and retried additions.
+            }
+            var memberId = EtcdCodec.memberId(member)
+            if (node.getMemberId().length > 0 && node.getMemberId() != memberId) {
+                return GrpcResponse(9, "etcd member identity changed", new Byte[0])
+            }
+            if (node.getPhaseValue() == 2) {
+                if (!member.getIsLearner()) { return GrpcResponse(9, "unrecorded etcd member is already voting", new Byte[0]) }
+                if (!this.kv.comparePut("/enois/cluster/state", EtcdCodec.revision(read),
+                    ClusterCodec.updated(state, ClusterCodec.phase(node, memberId, 3), node.getNodeId()))) { continue }
+                continue
+            }
+            return GrpcResponse(0, "", ClusterCodec.plan(state, node, members))
+        }
+        return clusterBusy()
+    }
+
+    private GrpcResponse promoteCore(Byte[] request) {
+        var message = ClusterCodec.join(request)
+        validateNodeId(message.getNodeId())
+        for (var attempt = 0; attempt < 20; attempt++) {
+            var read = this.read()
+            var state = ClusterCodec.state(read)
+            var node = ClusterCodec.node(state, message.getNodeId())
+            if (node == null) { return clusterDenied() }
+            if (!validControlToken(node.getTokenHash(), node.getTokenExpiresUnixMs(), message.getToken())) { return clusterDenied() }
+            if (message.getAdminTokenHash() != state.getAdminTokenHash()) { return GrpcResponse(9, "CP_ADMIN_TOKEN differs from cluster configuration", new Byte[0]) }
+            if (state.getActiveJoinNodeId() != node.getNodeId() || node.getPhaseValue() < 3) { return clusterBusy() }
+            var members = this.kv.members()
+            var member = EtcdCodec.member(members, node.getEtcdPeerEndpoint())
+            if (member == null) { return GrpcResponse(9, "assigned etcd member is missing", new Byte[0]) }
+            if (EtcdCodec.memberId(member) != node.getMemberId()) { return GrpcResponse(9, "etcd member identity changed", new Byte[0]) }
+            if (member.getIsLearner()) {
+                // Verify both the approved etcd listener and CP API before changing quorum.
+                var remote = boxConnection(node.getEtcdClientEndpoint(), "")
+                try {
+                    var status = remote.unary("etcdserverpb.Maintenance/Status", new Byte[0], 1000L, mapOf<String, String>())
+                    if (!status.ok()) { return GrpcResponse(14, "new etcd listener is not ready", new Byte[0]) }
+                    if (EtcdCodec.statusCluster(status.payload) != this.etcdId || EtcdCodec.statusMember(status.payload) != node.getMemberId()) {
+                        return GrpcResponse(9, "new etcd listener belongs to a different member or cluster", new Byte[0])
+                    }
+                } finally { remote.close() }
+                var api = boxConnection(node.getCpEndpoint(), "")
+                try {
+                    var health = api.unary("enois.box.v1.Box/Health", new Byte[0], 1000L, mapOf<String, String>())
+                    if (!health.ok()) { return GrpcResponse(14, "new CP API is not ready", new Byte[0]) }
+                    if (ClusterCodec.probeNode(health.payload) != node.getNodeId()) {
+                        return GrpcResponse(9, "new CP API has a different node ID", new Byte[0])
+                    }
+                } finally { api.close() }
+                this.kv.call("etcdserverpb.Cluster/MemberPromote", EtcdCodec.promote(node.getMemberId()))
+                continue // Ambiguous success is recovered by observing voting membership.
+            }
+            if (node.getPhaseValue() < 4) {
+                if (!this.kv.comparePut("/enois/cluster/state", EtcdCodec.revision(read),
+                    ClusterCodec.updated(state, ClusterCodec.phase(node, node.getMemberId(), 4), node.getNodeId()))) { continue }
+                continue
+            }
+            return GrpcResponse(0, "", ClusterCodec.plan(state, node, members))
+        }
+        return clusterBusy()
+    }
+
+    void markActive(String nodeId, String memberId) {
+        for (var attempt = 0; attempt < 20; attempt++) {
+            var read = this.read()
+            var state = ClusterCodec.state(read)
+            var node = ClusterCodec.node(state, nodeId)
+            if (node == null) { throw "CLUSTER002: local node has no cluster record" }
+            if (node.getMemberId() != memberId || node.getPhaseValue() < 3) { throw "CLUSTER002: local node is not ready for activation" }
+            var member = EtcdCodec.member(this.kv.members(), node.getEtcdPeerEndpoint())
+            if (member == null) { throw "CLUSTER002: local etcd member is missing" }
+            if (EtcdCodec.memberId(member) != memberId || member.getIsLearner()) { throw "CLUSTER002: local etcd member is not an assigned voter" }
+            var active = state.getActiveJoinNodeId()
+            if (active == nodeId) { active = "" }
+            if (this.kv.comparePut("/enois/cluster/state", EtcdCodec.revision(read), ClusterCodec.updated(state, ClusterCodec.activated(node), active))) { return }
+        }
+        throw "CLUSTER_IO: retry activation after concurrent cluster changes"
+    }
+}
+
+Bool validControlToken(String hash, Long expiry, String token) {
+    return Tokens.validShape(token) && expiry > System.currentTimeMillis() && hash.length > 0 && Tokens.matchesHash(hash, token)
+}
+GrpcResponse clusterDenied() { return GrpcResponse(16, "valid credential for this control-plane operation required", new Byte[0]) }
+GrpcResponse clusterBusy() { return GrpcResponse(10, "another join or cluster update is in progress; resume pending joins", new Byte[0]) }
+GrpcResponse clusterFailure(String error) {
+    if (error.startsWith("NODE001:") || error.startsWith("CLUSTER001:")) { return GrpcResponse(3, "invalid cluster operation request", new Byte[0]) }
+    if (error.startsWith("CLUSTER_IO:")) { return GrpcResponse(14, "etcd operation incomplete; retry the same operation", new Byte[0]) }
+    return GrpcResponse(13, "cluster state or operation failed; inspect CP logs and saved state", new Byte[0])
+}

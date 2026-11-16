@@ -1,0 +1,31 @@
+package internal.security
+
+import internal.control
+import internal.control.coordinator.EtcdKV
+import internal.control.coordinator.ClusterCodec
+import internal.security.WorkerCredentials
+import internal.security.Tokens
+import control.protocol.WorkerToken
+import java.lang.System
+
+// Shared approval in managed clusters; high-frequency session heartbeats stay local.
+class EtcdEnrollmentStore implements WorkerCredentials {
+    private EtcdKV kv
+    private Long ttlMs
+    public constructor(EtcdKV kv, Long ttlMs) {
+        this.kv = kv
+        this.ttlMs = ttlMs
+    }
+    public WorkerToken issue(String nodeId) {
+        validateNodeId(nodeId)
+        var token = Tokens.generate()
+        var expiry = System.currentTimeMillis() + this.ttlMs
+        this.kv.put("/enois/workers/enrollment/" + nodeId, ClusterCodec.workerGrant(Tokens.hash(token), expiry))
+        return ClusterCodec.workerToken(token, expiry)
+    }
+    public Bool valid(String nodeId, String token) {
+        if (!Tokens.validShape(token)) { return false }
+        var grant = ClusterCodec.grant(this.kv.read("/enois/workers/enrollment/" + nodeId))
+        return grant.getExpiresUnixMs() > System.currentTimeMillis() && Tokens.matchesHash(grant.getTokenHash(), token)
+    }
+}

@@ -3,6 +3,7 @@ package box
 import box.EtcdService
 import box.ProtoCodec
 import internal.control.registry.NodeRegistry
+import internal.control.coordinator.ClusterCoordinator
 import engine.grpc
 import engine.grpc.GrpcServer
 import engine.grpc.GrpcLoadBalancer
@@ -65,6 +66,19 @@ class Box {
             this.close()
             throw error
         }
+    }
+
+    // Managed cluster routes are configured before listeners start.
+    void cluster(ClusterCoordinator coordinator) {
+        if (this.started || this.closed.get()) { throw "BOX002: configure the cluster before starting the CP" }
+        this.api.handleResponse("enois.control.v1.ControlCluster/RegisterControlPlane", (request: Byte[]) -> coordinator.approve(request))
+        this.api.handleResponse("enois.control.v1.ControlCluster/PrepareJoin", (request: Byte[]) -> coordinator.prepare(request))
+        this.api.handleResponse("enois.control.v1.ControlCluster/Promote", (request: Byte[]) -> coordinator.promote(request))
+        this.api.handleResponse("enois.control.v1.ControlCluster/ListControlPlanes", (request: Byte[]) -> coordinator.list(request))
+        this.balancer.route("enois.control.v1.ControlCluster/RegisterControlPlane")
+        this.balancer.route("enois.control.v1.ControlCluster/PrepareJoin")
+        this.balancer.route("enois.control.v1.ControlCluster/Promote")
+        this.balancer.route("enois.control.v1.ControlCluster/ListControlPlanes")
     }
 
     // Public so a Kof spawn can enter it in integration tests (see AGENTS.md).

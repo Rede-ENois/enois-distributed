@@ -101,7 +101,7 @@ main() {
 Common response codes are OK (0), CANCELLED (1), UNKNOWN (2), DEADLINE_EXCEEDED
 (4), PERMISSION_DENIED (7), RESOURCE_EXHAUSTED (8), UNIMPLEMENTED (12), UNAVAILABLE
 (14), and UNAUTHENTICATED (16). See the
-[status mapping caveat](grpc_attention_points.md#status-mapping) for code 9.
+[status mapping details](grpc_attention_points.md#status-mapping); FAILED_PRECONDITION (9) is preserved.
 
 ## Choose credentials
 

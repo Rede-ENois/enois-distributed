@@ -8,7 +8,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Properties;
 
 /** CP-local credential hashes. Atomic replacement keeps approval across CP restarts. */
-public final class EnrollmentStore {
+public final class EnrollmentStore implements WorkerCredentials {
     private final Path file;
     private final long ttlMs;
     private final Properties grants = new Properties();

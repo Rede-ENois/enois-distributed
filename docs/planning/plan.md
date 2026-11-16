@@ -41,17 +41,40 @@ Success: `worker-01` appears Online in the registry, becomes Offline within the
 configured timeout after its agent is stopped or partitioned, and rejoins
 automatically when connectivity returns. See the [worker guide](../workers.md).
 
-Validation: 35 integration/unit tests plus the separate-process real-etcd smoke
+Validation: 43 integration/unit tests plus the separate-process real-etcd smoke
 test cover token issuance/rejection/persistence, join, abrupt worker termination,
 expiry, partitions, automatic rejoin,
 and CP restart. Cross-machine operation uses the same public endpoint; the
 repeatable automated checks run on loopback.
 
-Membership is ephemeral and independent of etcd availability in M1. Restarting
+In standalone M1, membership is ephemeral and independent of etcd availability. Restarting
 the CP clears the registry; approved agents with valid tokens repopulate it.
 Token hashes/expiry persist in a CP-local file. Certificate identity, single-use
 bootstrap exchange, full authorization/revocation, deployment assignments, reverse
-tunnels, and HA are deferred. Use a single CP replica; separate replicas cannot share sessions.
+tunnels, and full HA remain deferred. Worker sessions remain local to their CP.
+The managed cluster lifecycle below shares enrollment but does not add global
+worker-session ownership.
+
+## Additional delivery — Managed CP/etcd clusters (implemented)
+
+- [x] Explicit `enois-cp init`, `join`, and `start` lifecycle with an owned etcd
+  database/member, private restart journal, process lock, and subprocess recovery.
+- [x] Generated shared administrator token with private local persistence and
+  CLI reuse; verified automatic node-local etcd installation before membership changes.
+- [x] Root-only systemd setup on init/join, persistent application copy, readiness
+  notification, automatic restart and boot enablement, plus explicit foreground diagnostics.
+- [x] Separate administrator-approved CP tokens bound to node IDs and endpoints;
+  worker credentials cannot add CP or etcd members.
+- [x] Durable join intent, revision-fenced updates, learner addition, catch-up
+  promotion, idempotent retries, lost-response recovery, and restart without reset.
+- [x] Shared CP topology and worker enrollment hashes in etcd. Worker sessions
+  stay local; this does not complete transparent worker or gateway failover.
+- [x] Three-CP/three-etcd process validation, including an interrupted join,
+  serialized joins, seed failure, orphan adoption, and one-member outage.
+
+This delivers a foundation for M3–M4 without claiming the rest of those milestones.
+See the [cluster operating guide](../clusters.md). Three voters are needed to
+survive one member failure; removal and forced quorum recovery are operator work.
 
 ## Milestone 2 — End-to-end application works
 

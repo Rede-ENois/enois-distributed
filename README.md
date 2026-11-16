@@ -45,33 +45,52 @@ to the control plane.
 
 The network foundation (**M0**) and worker membership milestone (**M1**) are
 implemented. You can start a control plane, approve a worker ID, issue its token,
-and watch the agent join, report its health, disconnect, and reconnect.
+and watch the agent join, report its health, disconnect, and reconnect. Managed
+CP/etcd cluster bootstrap and token-approved CP joins are also available; see the
+[cluster guide](docs/clusters.md).
+
+Managed `init` generates and saves the shared CP administrator token. `init` and
+`join` download and verify etcd automatically on Linux AMD64/ARM64; provide
+`ETCD_BIN` to use an existing v3.6 installation. Setup needs GNU tar and HTTPS
+access to the release hosts. Default `init`/`join` require root and systemd,
+install a background service, and enable both CP and its supervised etcd at boot.
+See the [service guide](docs/services.md) for operation and foreground diagnostics.
 
 | Executable | What it does |
 | --- | --- |
-| `enois-cp` | Runs the control plane: worker enrollment, membership, health reports, and etcd connectivity checks. |
+| `enois-cp` | Runs the control plane; can create, join, and restart a managed CP/etcd node, or use an external etcd in standalone mode. |
 | `enois-worker` | Runs a worker agent that connects to the CP, presents its token, sends heartbeats, and reconnects after network failures. |
-| `enoisctl` | Lets an administrator approve worker IDs and inspect node state and diagnostic health. |
+| `enoisctl` | Lets an administrator approve worker and CP nodes, inspect cluster membership, and check node state and diagnostic health. |
 
 Workers initiate the connection; they need no inbound listener. A stopped worker
 becomes `OFFLINE` after the heartbeat timeout, five seconds by default. Enrollment
-hashes persist on the CP, while live sessions stay in memory, so approved agents
-with valid tokens can rejoin after a CP restart.
+hashes persist in the standalone CP file or in shared etcd for managed clusters.
+Live worker sessions remain local to their connected CP, so approved agents with
+valid tokens can rejoin that CP after it restarts.
 
-This is a **development implementation for trusted networks**. It runs one CP,
-uses plaintext listeners, and leaves inspection endpoints open to that network.
-Application deployment, request routing, node certificates, immediate revocation,
-and high availability are still ahead. An `ONLINE` worker currently means its
-agent is in contact; it does not mean an application backend is running.
+This is a **development implementation for trusted networks**. Managed clusters
+coordinate CP admission through etcd, while worker session ownership and automatic
+failover between CPs remain future work. The launchers use plaintext listeners;
+worker inspection is open to that network. Application deployment, request routing,
+node certificates, and immediate revocation are still ahead. An `ONLINE` worker
+currently means its agent is in contact; it does not mean an application backend
+is running.
 
 ## Try it locally
 
-You need Linux, Bash, the official **Kof 0.7.0 JVM distribution**, **Maven 3.9+**,
-and **JDK 21+** for Maven. The launchers use Kof's embedded JDK when available.
-OpenSSL is required for the test suite.
+For a prebuilt application with its own Java runtime, use the
+[executable release guide](docs/releases.md). Updates to `main` publish versioned
+Linux x86_64 archives containing `enois-cp`, `enois-worker`, and `enoisctl`.
 
-Run the commands from the repository root. Use separate terminals for the CP
-and worker, since both run in the foreground.
+You need Linux, Bash, the official **Kof 0.7.0 JVM distribution**, **Maven 3.9+**,
+and **JDK 21+** for Maven to build from source. Built applications include their own Java runtime.
+OpenSSL and the systemd analysis tools are required for the test suite.
+
+The walkthrough below uses standalone mode. To create an etcd database together
+with the first CP and add more CP/etcd nodes, follow [Create and grow a cluster](docs/clusters.md).
+
+Run the commands from the repository root. This standalone walkthrough runs the
+CP and worker in the foreground, so use separate terminals.
 
 ### 1. Build the applications
 
@@ -80,7 +99,8 @@ and worker, since both run in the foreground.
 ```
 
 If your tools are outside `PATH`, set `KOF` and `MVN` to their executable paths.
-`KOF_ROOT` can point runtime discovery to a nonstandard Kof installation. The
+`KOF_ROOT` points the build to a nonstandard Kof installation. Execution uses the
+compiled distribution under `target/enois/` and never builds automatically. The
 [build guide](docs/control-plane.md#build) has the details.
 
 ### 2. Start the control plane
@@ -153,6 +173,9 @@ file, `var/enois-cp/workers.properties` by default, across CP restarts.
 | M3 — The platform recovers | Readiness-based routing, durable desired state, reconciliation, and replica recovery. | Planned |
 | M4 — Controlled external contributors | Node identity, authorization, revocation, isolation, HA, and operational visibility. | Planned |
 
+Managed CP/etcd bootstrap is delivered as a foundation for the later recovery
+and HA milestones; it does not complete global worker-session failover or gateway HA.
+
 The [implementation plan](docs/planning/plan.md) defines the acceptance criteria
 for each milestone. The [backlog](docs/planning/backlog.md) tracks the work behind
 them.
@@ -163,7 +186,8 @@ Executable entry points live in `apps/enois-cp`, `apps/enois-worker`, and
 `apps/enoisctl`. Shared Kof code lives in `src`: the gRPC engine under
 `engine/grpc`, membership under `internal/control/registry`, and the agent under
 `internal/worker`. ID/text validation shared by the CP and worker lives in
-`internal/control/NodeValidation.kf`. Small Java helpers under `src/interop` handle
+`internal/control/NodeValidation.kf`. Managed node lifecycle and join policy live in
+`internal/control/coordinator`. Small Java helpers under `src/interop` handle
 interoperability, protobuf codecs, and credential storage. Wire schemas live in
 `proto`, and tests in `tests`.
 
@@ -175,11 +199,13 @@ Run the complete suite with:
 
 It covers gRPC interoperability and TLS, enrollment and credential rejection,
 session expiry, partitions, reconnects, CP restart, and etcd polling. The current
-suite has 35 tests. For a separate-process check against real etcd, install etcd
-v3 and Python 3, build, then run:
+suite has 43 tests. For separate-process checks against real etcd, install etcd
+v3.6 and Python 3, build, then run:
 
 ```sh
 ETCD_BIN=/path/to/etcd ETCDCTL_BIN=/path/to/etcdctl ./scripts/test-etcd.sh
+# Three managed CP/etcd nodes, interrupted joins, lost replies, and member failure:
+ETCD_BIN=/path/to/etcd ETCDCTL_BIN=/path/to/etcdctl ./scripts/test-cluster.sh
 ```
 
 Read [AGENTS.md](AGENTS.md) for the Kof conventions and compiler constraints used
@@ -192,6 +218,9 @@ versions in sync, and use the milestone plan to guide scope.
 | --- | --- |
 | [Original vision](docs/ideation/distributed_system.md) · Portuguese | Understand the cooperative network, trust principles, and long-term goals. |
 | [System design](docs/system/system_design.md) | Understand component boundaries, sessions, enrollment, data ownership, and coordination. |
+| [Cluster guide](docs/clusters.md) | Create a cluster, approve CP nodes, resume joins, and restart managed etcd. |
+| [System services](docs/services.md) | Install CP/etcd supervision as root, enable boot startup, inspect logs, and upgrade. |
+| [Executable releases](docs/releases.md) | Download and run applications, build packages, and understand automatic versions. |
 | [Control-plane guide](docs/control-plane.md) | Configure the CP, set up etcd, and use its diagnostic API. |
 | [Worker guide](docs/workers.md) | Approve a worker, issue a token, run its agent, and troubleshoot reconnects. |
 | [gRPC engine](docs/engine/README.md) | Work with transport APIs, credentials, balancing, and interoperability limits. |

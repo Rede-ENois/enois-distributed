@@ -1,0 +1,10 @@
+package internal.control.coordinator
+
+import internal.control.coordinator.ClusterNode
+import java.lang.Runnable
+
+class ClusterNodeShutdown implements Runnable {
+    private ClusterNode node
+    public constructor(ClusterNode node) { this.node = node }
+    public void run() { this.node.close() }
+}

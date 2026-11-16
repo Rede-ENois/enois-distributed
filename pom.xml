@@ -2,8 +2,9 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>dev.enois</groupId>
   <artifactId>enois-distributed</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>${revision}</version>
   <properties>
+    <revision>0.1.0-dev</revision>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <grpc.version>1.85.1</grpc.version>

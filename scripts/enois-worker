@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
-source scripts/runtime.sh
-if [[ ! -f target/enois-worker/Default/Main.class ]]; then
+enois_root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+if [[ ! -x "$enois_root/target/enois/bin/enois-worker" ]]; then
     printf 'Build the worker node first with ./scripts/build.sh\n' >&2
     exit 1
 fi
-exec "$java_cmd" --enable-native-access=ALL-UNNAMED \
-    -cp "target/enois-worker:target/classes:$(cat target/classpath.txt):$kof_jar" Default.Main "$@"
+exec "$enois_root/target/enois/bin/enois-worker" "$@"

@@ -47,7 +47,7 @@ for enrollment exits with `WORKER003`; obtain a fresh token and restart it.
 Do not give the worker `CP_ADMIN_TOKEN`. Tokens and administrator credentials
 are not printed in normal CP/agent logs or returned by node inspection.
 
-etcd may be unavailable during M1 testing. Health reports its failure, while
+In standalone mode, etcd may be unavailable during M1 testing. Health reports its failure, while
 approval and membership work independently. Workers only need the CP public
 TCP port (50051 by default), not its backend port (50052) or inbound connectivity.
 The listeners currently use plaintext; keep both ports and credentials within
@@ -75,11 +75,25 @@ health report and last-seen timestamp remain inspectable.
 Network failures use bounded exponential backoff. The agent registers again when
 its session expires or is forgotten, presenting its worker token each time.
 CP restart clears volatile sessions but reloads token hashes from
-`CP_ENROLLMENT_FILE`, so agents with valid tokens rejoin automatically. Preserve
-that file across CP restarts. Losing the file requires new operator approval.
+`CP_ENROLLMENT_FILE` in standalone mode, so agents with valid tokens rejoin
+automatically. Preserve that file across standalone CP restarts. Losing it
+requires new operator approval. Managed clusters store approval hashes in etcd.
 Token validity uses CP wall-clock time and is checked at registration. Expiry or
 replacement does not terminate an already running session; immediate revocation
 and per-node certificate identity remain later security work.
+
+## Workers in a managed CP cluster
+
+The [cluster lifecycle](clusters.md) starts multiple CPs with an etcd member on
+each host. Worker tokens issued by any active managed CP are shared through etcd
+and can be validated at another CP. This requires etcd quorum for new approvals
+and registrations; an unavailable credential store returns UNAVAILABLE (14).
+
+Worker sessions and health reports are still owned by the connected CP. Set
+`CP_ENDPOINT` to that CP and inspect the worker there. Automatic failover between
+CP endpoints and global session ownership are not implemented yet. CP join tokens
+and worker tokens are separate credentials; `register-cp` tokens cannot register
+workers, and a worker token cannot add a CP/etcd member.
 
 ## Configuration
 
@@ -88,8 +102,8 @@ and per-node certificate identity remain later security work.
 | `CP_ENDPOINT` | `http://127.0.0.1:50051` | Worker/client destination, explicit host and port |
 | `CP_CA_PEM` | empty | Server CA bundle for HTTPS destinations; the current CP launcher serves plaintext |
 | `WORKER_TOKEN` | required | CP-issued token for this worker ID; never an administrator credential |
-| `CP_ADMIN_TOKEN` | required on CP and enrollment CLI | Same administrator credential, 32–1024 characters without controls |
-| `CP_ENROLLMENT_FILE` | `var/enois-cp/workers.properties` | CP-local persistent token hashes and expiry; owner-only file |
+| `CP_ADMIN_TOKEN` | required in standalone mode | Same administrator credential; managed init generates it and the local CLI reads `CP_STATE_DIR/admin.token` |
+| `CP_ENROLLMENT_FILE` | `var/enois-cp/workers.properties` | Standalone approval hashes; managed clusters use etcd |
 | `CP_TOKEN_TTL_MS` | `86400000` | Validity for newly issued tokens, 1000–604800000 ms (up to seven days) |
 | `WORKER_NODE_ID` | `worker-01` | Stable ID, 1–128 ASCII letters, digits, dots, underscores, or dashes |
 | `WORKER_ADDRESS` | empty | Optional descriptive text, at most 256 characters, no controls |
@@ -153,7 +167,8 @@ restart, shutdown, bounded backoff, administrative issuance, credential rejectio
 expiry, token replacement, and persisted credential hashes. `scripts/test-etcd.sh` also checks actual
 `enois-cp`/`enois-worker`/`enoisctl` processes, an abrupt worker stop, and CP restart against etcd.
 
-M1 supports one CP with ephemeral membership and no assignments, application
+Standalone M1 supports one CP; managed clusters add shared enrollment while
+keeping worker sessions local to each CP. There are no assignments, application
 readiness, reverse tunnel, certificate identity, fine-grained authorization, or HA.
 Admission requires the worker ID and its bearer token; health remains self-reported. Repeated registrations from different
 processes using one node ID can replace each other. Offline entries are retained

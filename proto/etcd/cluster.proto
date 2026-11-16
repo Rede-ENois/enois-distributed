@@ -1,0 +1,33 @@
+syntax = "proto3";
+package etcdserverpb;
+option java_package = "box.etcd.protocol";
+option java_multiple_files = true;
+import "etcd/kv.proto";
+
+// Wire-compatible subset of etcd v3.6.5 api/etcdserverpb/rpc.proto.
+service Cluster {
+  rpc MemberList(MemberListRequest) returns (MemberListResponse);
+  rpc MemberAdd(MemberAddRequest) returns (MemberAddResponse);
+  rpc MemberPromote(MemberPromoteRequest) returns (MemberPromoteResponse);
+}
+service Maintenance { rpc Status(StatusRequest) returns (StatusResponse); }
+message Member {
+  uint64 ID = 1;
+  string name = 2;
+  repeated string peerURLs = 3;
+  repeated string clientURLs = 4;
+  bool isLearner = 5;
+}
+message MemberListRequest { bool linearizable = 1; }
+message MemberListResponse { ResponseHeader header = 1; repeated Member members = 2; }
+message MemberAddRequest { repeated string peerURLs = 1; bool isLearner = 2; }
+message MemberAddResponse { ResponseHeader header = 1; Member member = 2; repeated Member members = 3; }
+message MemberPromoteRequest { uint64 ID = 1; }
+message MemberPromoteResponse { ResponseHeader header = 1; repeated Member members = 2; }
+message StatusRequest {}
+message StatusResponse {
+  ResponseHeader header = 1;
+  string version = 2;
+  uint64 leader = 4;
+  bool isLearner = 10;
+}

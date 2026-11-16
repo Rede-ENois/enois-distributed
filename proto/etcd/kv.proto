@@ -10,9 +10,23 @@ option java_multiple_files = true;
 service KV {
   rpc Range(RangeRequest) returns (RangeResponse);
   rpc Put(PutRequest) returns (PutResponse);
+  rpc Txn(TxnRequest) returns (TxnResponse);
 }
+message ResponseHeader { uint64 cluster_id = 1; uint64 member_id = 2; int64 revision = 3; }
+message HeaderResponse { ResponseHeader header = 1; }
 message RangeRequest { bytes key = 1; }
-message RangeResponse { repeated KeyValue kvs = 2; }
-message KeyValue { bytes key = 1; bytes value = 5; }
+message RangeResponse { ResponseHeader header = 1; repeated KeyValue kvs = 2; }
+message KeyValue { bytes key = 1; int64 mod_revision = 3; bytes value = 5; }
 message PutRequest { bytes key = 1; bytes value = 2; }
-message PutResponse {}
+message PutResponse { ResponseHeader header = 1; }
+message Compare {
+  enum CompareResult { EQUAL = 0; }
+  enum CompareTarget { VERSION = 0; CREATE = 1; MOD = 2; }
+  CompareResult result = 1;
+  CompareTarget target = 2;
+  bytes key = 3;
+  int64 mod_revision = 6;
+}
+message RequestOp { PutRequest request_put = 2; }
+message TxnRequest { repeated Compare compare = 1; repeated RequestOp success = 2; }
+message TxnResponse { ResponseHeader header = 1; bool succeeded = 2; }

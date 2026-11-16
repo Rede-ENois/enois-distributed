@@ -4,7 +4,7 @@ import internal.control.registry.NodeSession
 import internal.control
 import internal.control.NodeCodec
 import internal.control.NodeListCodec
-import internal.security.EnrollmentStore
+import internal.security.WorkerCredentials
 import internal.security.Tokens
 import engine.grpc.GrpcResponse
 import java.lang.System
@@ -16,10 +16,10 @@ class NodeRegistry {
     private ReentrantLock lock
     private Int intervalMs
     private Int timeoutMs
-    private EnrollmentStore enrollments
+    private WorkerCredentials enrollments
     private String adminToken
 
-    public constructor(Int intervalMs, Int timeoutMs, EnrollmentStore enrollments, String adminToken) {
+    public constructor(Int intervalMs, Int timeoutMs, WorkerCredentials enrollments, String adminToken) {
         if (intervalMs < 100 || intervalMs > 60000 || timeoutMs < intervalMs * 3 || timeoutMs > 3600000) {
             throw "NODE001: heartbeat interval must be 100–60000 ms and timeout at least three intervals, at most one hour"
         }
@@ -73,7 +73,11 @@ class NodeRegistry {
         }
         this.lock.lock()
         try {
-            if (!this.enrollments.valid(nodeId, token)) {
+            var approved = false
+            try { approved = this.enrollments.valid(nodeId, token) } catch (String error) {
+                return GrpcResponse(14, "worker credential store is unavailable", new Byte[0])
+            }
+            if (!approved) {
                 return GrpcResponse(16, "valid CP-issued worker token required", new Byte[0])
             }
             var current = this.nodes.get(nodeId)

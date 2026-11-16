@@ -15,8 +15,14 @@ probe falsifies one, update this file.
   JDK.
 - Maven is not on PATH; the scripts expect `MVN=/tmp/apache-maven-3.9.9/bin/mvn`.
 - Build produces `target/kof` (Kof classes), `target/classes` (Java interop)
-  and `target/classpath.txt` (runtime dependencies); run Kof artifacts with
-  those jars plus Kof's `lib/kof.jar` on the classpath.
+  and `target/classpath.txt` (build-time dependency paths). It assembles executable
+  jars, launchers and a linked Java 25 runtime under `target/enois/`. Source
+  launchers only execute that tree; `scripts/build-env.sh` discovers Kof for
+  building/testing. Runtime launchers never discover Kof/Maven or compile code.
+- `scripts/package.sh` archives a completed build into `dist/`; it does not build.
+  `VERSION` sets the minimum version; main-branch releases increment numeric
+  `vMAJOR.MINOR.PATCH` tags, reusing the tag on a rerun of the same commit. Keep
+  publishing after tests and asset upload, and keep the release workflow serialized.
 - Kof language reference: `/home/mrfoxxo/tools/kof4j/`
   (`learn/NN-*.md`, `docs/language-reference/*.md`).
 
@@ -37,7 +43,8 @@ probe falsifies one, update this file.
   `internal.control.testing` under `tests/interop/internal/control/testing`.
   Keep the generated protobuf package `control.protocol` and gRPC wire names
   independent from implementation package moves. `src/api`, `src/cmd`, and
-  the remaining internal component directories are reserved for later work.
+  the `reconciler`, `routing`, gateway, and data-access directories remain
+  reserved for later work.
 - A module is the source root passed to the compiler: recursively collected
   `.kf` files share a module, and it may contain exactly one `main()` (PKG002 otherwise).
   Building a single file compiles the whole containing directory. Library
@@ -141,11 +148,49 @@ probe falsifies one, update this file.
   (`RawGrpc.unaryMethod`, `RawGrpc.headerKey`, `RawGrpcServer.unary`,
   `RawGrpcServer.mtls`).
 
+## Managed CP clusters
+
+- `enois-cp init|join|start` owns a local etcd process and private journal under
+  `CP_STATE_DIR`. No-argument mode retains the standalone external-etcd lifecycle.
+- Default init/join require root and install `enois-cp@<node>.service`: root-run
+  CP supervises its etcd child, systemd restarts CP and enables boot startup.
+  Readiness notification comes after admission. State defaults to `/var/lib/enois`,
+  installed code to `/opt/enois`, private environment to `/etc/enois`. Never put
+  admission secrets in unit arguments/environment files. Reuse matching services,
+  refuse foreign units/etcd listeners, and close node.lock before systemd starts.
+- `--foreground` explicitly bypasses service installation for tests/diagnostics.
+  System service tests use an isolated manager and offline systemd enable/verify;
+  never enable test services in the host manager or reboot it.
+- Systemd WorkingDirectory/EnvironmentFile are scalar paths: do not wrap them in
+  quotes. ExecStart uses argument quoting. Reject systemd-analyze diagnostics
+  even when verify exits 0: ignored EnvironmentFile directives lose CP_STATE_DIR
+  and make start search a fallback directory without the saved node journal.
+- Managed init generates a shared 256-bit administrator credential when omitted;
+  `admin.token` is private and reused by restarts and the local CLI. First join
+  needs the same secret, separately from its scoped CP join token.
+- `EtcdInstaller` downloads pinned v3.6.5 AMD64/ARM64 artifacts, verifies upstream
+  SHA-256 before extraction, and atomically installs under the node's `bin/`.
+  `ETCD_BIN` bypasses download with executable/v3.6 validation. Provision before
+  requesting membership changes; never install globally or overwrite etcd data.
+- Cluster policy is Kof in `src/internal/control/coordinator`; Java helpers in
+  `src/interop/internal/control/coordinator` handle protobufs, process ownership,
+  atomic local journals, and filesystem locks. Keep etcd's membership/Txn field
+  numbers compatible with its upstream v3.6 schema.
+- Persist join intent before MemberAdd, add only learners, and promote only after
+  etcd catch-up and CP listener checks. etcd revision comparisons serialize state
+  changes across CPs. Never reset initialized data or use force-new-cluster.
+- Managed mode uses the `WorkerCredentials` interface with `EtcdEnrollmentStore`;
+  standalone mode uses the local `EnrollmentStore`. High-frequency worker sessions
+  remain local; do not claim transparent worker failover between CPs.
+- `scripts/test-cluster.sh` verifies real three-node bootstrap/join/recovery;
+  `tests/ClusterTest.kf` covers shared credentials and gRPC code 9 preservation.
+
 ## Runtime behaviors discovered with Kof + gRPC (verified)
 
 - Worker admission requires CP-issued per-node enrollment tokens. `CP_ADMIN_TOKEN`
   gates issuance through `enoisctl register NODE_ID`; `WORKER_TOKEN` gates every
-  NodeRegistry registration. Token hashes/expiry live in `CP_ENROLLMENT_FILE`;
+  NodeRegistry registration. Token hashes/expiry live in `CP_ENROLLMENT_FILE`
+  for standalone mode and in etcd for managed clusters;
   keep tokens out of logs and node inspection. Java helpers in
   `src/interop/internal/security` own JDK crypto and atomic file I/O; registration
   and authorization policy stay in Kof. Tests use isolated stores under `target`.

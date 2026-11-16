@@ -58,9 +58,8 @@ Thrown handler failures become UNKNOWN (2) with the thrown message, so keep
 sensitive details out of exception text sent to callers.
 
 The client maps exception-message status names through `grpcStatusCodes()`.
-**FAILED_PRECONDITION (9) is currently missing from that map**, so it becomes
-UNKNOWN (2), with the original failure text as the description. Unrecognized
-exception messages also become UNKNOWN. The mapper depends on the Java error
+FAILED_PRECONDITION (9) is preserved, including etcd learner-readiness responses.
+Unrecognized exception messages become UNKNOWN (2). The mapper depends on the Java error
 message format; keep the independent interoperability tests when changing gRPC
 or Kof versions.
 

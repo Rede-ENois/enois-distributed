@@ -6,11 +6,29 @@ import box.Environment
 import internal.control.registry.NodeRegistry
 import internal.security.EnrollmentStore
 import internal.security.Tokens
+import internal.control.coordinator.LocalNodeConfig
+import internal.control.coordinator.ClusterNode
+import internal.control.coordinator.ClusterNodeShutdown
+import internal.control.coordinator.SystemService
 import java.lang.Runtime
 import java.lang.Runnable
 import java.lang.Thread
+import java.lang.System
 
-main() {
+main(args: String[]) {
+    if (args.length == 1 && args[0] == "--help") {
+        println("Usage: enois-cp [init | join | start] [--foreground]")
+        println("init/join require root and enable a background systemd service; --foreground runs development/diagnostic nodes directly")
+        println("No arguments: standalone external etcd")
+        return
+    }
+    var foreground = args.length == 2 && args[1] == "--foreground"
+    if (args.length > 2 || (args.length == 2 && !foreground) ||
+        (args.length > 0 && args[0] != "init" && args[0] != "join" && args[0] != "start")) {
+        println("Usage: enois-cp [init | join | start] [--foreground] (init/join install a system service as root)")
+        System.exit(2)
+        return
+    }
     // Validate configuration before allocating transport resources.
     var backendPort = Environment.number("CP_BACKEND_PORT", 50052, 0, 65535)
     var publicPort = Environment.number("CP_PORT", 50051, 0, 65535)
@@ -18,9 +36,29 @@ main() {
     var timeoutMs = Environment.number("ETCD_TIMEOUT_MS", 1000, 1, 60000)
     var heartbeatMs = Environment.number("CP_HEARTBEAT_INTERVAL_MS", 1000, 100, 60000)
     var offlineMs = Environment.number("CP_OFFLINE_TIMEOUT_MS", 5000, 300, 3600000)
+    if (offlineMs < heartbeatMs * 3) { throw "NODE001: offline timeout must be at least three heartbeat intervals" }
+    var tokenTtl = Environment.number("CP_TOKEN_TTL_MS", 86400000, 1000, 604800000)
+    if (args.length > 0) {
+        Environment.number("CP_JOIN_TIMEOUT_MS", 180000, 1000, 3600000)
+        if (!foreground && args[0] != "start") {
+            SystemService.install(args[0])
+            return
+        }
+        var config = new LocalNodeConfig(args[0])
+        try {
+            var adminToken = config.adminToken()
+            if (args[0] == "init") { println("enois-cp: shared administrator credential saved in " + config.adminTokenPath()) }
+            var node = ClusterNode(config, adminToken, tokenTtl as Long, timeoutMs as Long, intervalMs, heartbeatMs, offlineMs,
+                Environment.number("CP_JOIN_TIMEOUT_MS", 180000, 1000, 3600000))
+            try {
+                Runtime.getRuntime().addShutdownHook(new Thread(ClusterNodeShutdown(node) as Runnable))
+                node.run()
+            } finally { node.close() }
+        } finally { config.close() }
+        return
+    }
     var adminToken = Environment.text("CP_ADMIN_TOKEN", "")
     Tokens.requireAdminToken(adminToken)
-    var tokenTtl = Environment.number("CP_TOKEN_TTL_MS", 86400000, 1000, 604800000)
     var enrollments = new EnrollmentStore(Environment.text("CP_ENROLLMENT_FILE", "var/enois-cp/workers.properties"), tokenTtl as Long)
     var registry = NodeRegistry(heartbeatMs, offlineMs, enrollments, adminToken)
     var client = boxConnection(Environment.text("ETCD_ENDPOINT", "http://127.0.0.1:2379"),

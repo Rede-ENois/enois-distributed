@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Choose version
+        id: version
+        run: |
+          version=$(python3 scripts/next-version.py)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "latest=$(python3 scripts/next-version.py --latest)" >> "$GITHUB_OUTPUT"
+          echo "ENOIS_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install pinned Kof toolchain
+        run: |
+          ./scripts/setup-kof.sh "$RUNNER_TEMP/kof"
+          echo "$RUNNER_TEMP/kof/bin" >> "$GITHUB_PATH"
+      - name: Test versioning, build, and test applications
+        run: |
+          python3 tests/test_release_version.py
+          ./scripts/test.sh
+      - name: Package and test executable release
+        run: |
+          ./scripts/package.sh
+          ./scripts/test-release.sh "dist/enois-distributed-v$ENOIS_VERSION-linux-x86_64.tar.gz"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+          LATEST: ${{ steps.version.outputs.latest }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' > target/release-draft; then
+            if [[ $(cat target/release-draft) = false ]]; then
+              echo "Release $TAG is already published; leaving it unchanged."
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "enois $TAG" --draft --generate-notes
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" dist/*.tar.gz dist/*.sha256 --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$LATEST"

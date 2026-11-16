@@ -1,0 +1,32 @@
+package internal.control.coordinator
+
+import engine.grpc.GrpcClient
+import internal.control.coordinator.EtcdCodec
+
+class EtcdKV {
+    private GrpcClient client
+    private Long timeoutMs
+    private String clusterId
+    public constructor(GrpcClient client, Long timeoutMs, String clusterId) {
+        this.client = client
+        this.timeoutMs = timeoutMs
+        this.clusterId = clusterId
+    }
+    Byte[] call(String method, Byte[] request) {
+        var reply = this.client.unary(method, request, this.timeoutMs, mapOf<String, String>())
+        if (!reply.ok()) { throw "CLUSTER_IO: " + reply.code + " " + reply.description }
+        if (this.clusterId.length > 0 && EtcdCodec.responseCluster(reply.payload) != this.clusterId) {
+            throw "CLUSTER002: etcd response belongs to a different cluster"
+        }
+        return reply.payload
+    }
+    Byte[] read(String key) { return this.call("etcdserverpb.KV/Range", EtcdCodec.range(key)) }
+    void put(String key, Byte[] value) {
+        if (this.clusterId.length > 0) { this.read(key) }
+        this.call("etcdserverpb.KV/Put", EtcdCodec.put(key, value))
+    }
+    Bool comparePut(String key, Long revision, Byte[] value) {
+        return EtcdCodec.succeeded(this.call("etcdserverpb.KV/Txn", EtcdCodec.comparePut(key, revision, value)))
+    }
+    Byte[] members() { return this.call("etcdserverpb.Cluster/MemberList", EtcdCodec.list()) }
+}
