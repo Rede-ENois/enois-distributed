@@ -84,7 +84,7 @@ Linux x86_64 archives containing `enois-cp`, `enois-worker`, and `enoisctl`.
 
 You need Linux, Bash, the official **Kof 0.7.0 JVM distribution**, **Maven 3.9+**,
 and **JDK 21+** for Maven to build from source. Built applications include their own Java runtime.
-OpenSSL and the systemd analysis tools are required for the test suite.
+OpenSSL, ripgrep (`rg`), and the systemd analysis tools are required for the test suite.
 
 The walkthrough below uses standalone mode. To create an etcd database together
 with the first CP and add more CP/etcd nodes, follow [Create and grow a cluster](docs/clusters.md).

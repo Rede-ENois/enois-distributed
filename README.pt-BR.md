@@ -89,7 +89,7 @@ arquivos versionados para Linux x86_64 com `enois-cp`, `enois-worker` e `enoisct
 
 Você precisa de Linux, Bash, da distribuição oficial **Kof 0.7.0 para JVM**, de
 **Maven 3.9+** e de **JDK 21+** para compilar o código. As aplicações compiladas
-incluem seu próprio Java. A suíte de testes exige OpenSSL e as ferramentas de análise do systemd.
+incluem seu próprio Java. A suíte de testes exige OpenSSL, ripgrep (`rg`) e as ferramentas de análise do systemd.
 
 O passo a passo abaixo usa o modo independente. Para criar o banco do etcd junto
 com o primeiro CP e adicionar outros nós de CP/etcd, siga o [guia de clusters](docs/clusters.md).

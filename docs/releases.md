@@ -50,7 +50,8 @@ release so replacing the application does not replace its token or database.
 ## Build from source
 
 The build machine needs the Kof 0.7.0 JVM distribution, Maven 3.9+, JDK 21+ for
-Maven, and the usual Linux build utilities. Kof's bundled Java 25 `jar` and
+Maven, and the usual Linux build utilities. Tests also require ripgrep (`rg`);
+the release workflow installs it explicitly before running tests. Kof's bundled Java 25 `jar` and
 `jlink` tools assemble the distribution. The workflow downloads the pinned
 official Kof artifact and checks its SHA-256 using `scripts/setup-kof.sh`.
 
