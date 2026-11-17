@@ -176,8 +176,10 @@ class GatewayRouter implements GatewayHttpHandler {
             var retire = lease.getExpiresUnixMs()
             if (session != null) {
                 if (session.lease.getSessionId() != lease.getSessionId() || session.lease.getRevision() != lease.getRevision() ||
-                    session.lease.getAppId() != lease.getAppId() || session.lease.getVersion() != lease.getVersion()) {
-                    if (lease.getIssuedUnixMs() <= session.lease.getIssuedUnixMs()) { throw "GATEWAY_STALE: tunnel session replaced" }
+                    session.lease.getAppId() != lease.getAppId() || session.lease.getVersion() != lease.getVersion() ||
+                    session.lease.getControllerEpoch() != lease.getControllerEpoch() || session.lease.getGrantGeneration() != lease.getGrantGeneration() ||
+                    session.lease.getDeploymentGeneration() != lease.getDeploymentGeneration() || session.lease.getSessionGeneration() != lease.getSessionGeneration()) {
+                    if (!this.newer(lease, session.lease)) { throw "GATEWAY_STALE: tunnel session replaced" }
                     if (session.retireUnixMs > retire) { retire = session.retireUnixMs }
                     session.retired = true
                     session.withdraw(GatewayCodec.error(502, "worker tunnel replaced; outcome may be unknown"))
@@ -216,6 +218,14 @@ class GatewayRouter implements GatewayHttpHandler {
             }
             throw "GATEWAY_INTERNAL: missing accepted session"
         } finally { this.lock.unlock() }
+    }
+
+    private Bool newer(TunnelLease next, TunnelLease previous) {
+        if (next.getControllerEpoch() != previous.getControllerEpoch()) { return next.getControllerEpoch() > previous.getControllerEpoch() }
+        if (next.getGrantGeneration() != previous.getGrantGeneration()) { return next.getGrantGeneration() > previous.getGrantGeneration() }
+        if (next.getDeploymentGeneration() != previous.getDeploymentGeneration()) { return next.getDeploymentGeneration() > previous.getDeploymentGeneration() }
+        if (next.getSessionGeneration() != previous.getSessionGeneration()) { return next.getSessionGeneration() > previous.getSessionGeneration() }
+        return next.getIssuedUnixMs() > previous.getIssuedUnixMs()
     }
 
     // Retain replacement fences until every formerly issued credential has expired.

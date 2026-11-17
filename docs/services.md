@@ -102,10 +102,11 @@ For an expired pending token or configuration correction, stop the unit, reissue
 the same approval if needed, then rerun the original `init` or `join` with the
 same state directory and corrected settings. Boot retries use saved credentials;
 they do not invent replacement tokens or clusters. Operational settings and an
-explicit `ETCD_BIN` are retained when omitted on a repeat setup. M2 settings
-`CP_GATEWAY_ENDPOINT`, `CP_GATEWAY_KEY_FILE`, and optional `CP_TUNNEL_TTL_MS`
-are also retained; only the private key path is saved, never its contents.
-Use an absolute protected key path such as `/etc/enois/gateway.key` and stop the
+explicit `ETCD_BIN` are retained when omitted on a repeat setup. M3 settings
+`CP_GATEWAY_ENDPOINT`, `CP_GATEWAY_KEY_FILE`, `CP_DATA_KEY_FILE`,
+`CP_TUNNEL_TTL_MS`, `CP_CONTROLLER_LEASE_MS` and `CP_READINESS_GRACE_MS`
+are also retained; only private key paths are saved, never their contents.
+Use absolute protected key paths such as `/etc/enois/gateway.key` and `/etc/enois/data.key` and stop the
 unit before changing these settings. See [application operations](applications.md).
 
 For an application upgrade, stop the unit and rerun its original setup command

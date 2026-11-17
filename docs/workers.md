@@ -197,13 +197,22 @@ connections; no inbound worker firewall opening is needed. Keep database storage
 its credentials, the CP administrator credential, and the gateway signing key off
 workers. The client supplies test-write authorization per request.
 
-## Planned replica and task roles
+## Replica and task roles (M3)
 
-M2's worker can host or forward a generic backend, but it has no separate replica,
-media or delegated-task role yet. The [execution design](system/backend_execution.md)
-plans a trusted frontend REST replica pool and separate media/general task
-workers in M3. Only approved task capacity may later run on community nodes;
-full Java replicas handling private application context remain trusted. Both
-replicas and workers use scoped Data Access APIs, with no DB credentials or direct
-DB access. The real backend is integrated after M3 and before M4 after adapting
-its persistence layer, initially using trusted execution nodes.
+The same `enois-worker` executable can receive administrator-granted
+`backend-replica`, `worker`, `media-processor` or `media-origin` roles. Enrollment
+alone grants none of these. `WORKER_APPS_ENABLED=true` opts into assignment and
+execution. Trusted backend replicas get gateway/data profiles; helpers receive
+separate task profiles and pull only their granted versioned capabilities from
+the trusted data service. The CP supplies the discovered data endpoint; the old
+`EXAMPLE_DATA_ENDPOINT` setting is not needed for M3 assignments.
+
+Granted slots (1–16) bound helper concurrency. `drain` stops new claims while
+existing attempts can finish. `WORKER_TASK_DELAY_MS` (0–60000, default 0) is a
+fault-test fixture delay with lease renewal, not a scheduling policy. An interrupted
+helper leaves attempts for lease-based recovery rather than replaying local work.
+
+All execution remains trusted in M3. Community grants do not receive runnable
+credentials until M4 controls exist. Replicas/helpers use scoped Data Access APIs
+without DB credentials or direct DB access. The real Java backend follows M3 after
+its persistence layer is adapted. See [application operations](applications.md).

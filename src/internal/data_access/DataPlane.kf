@@ -1,0 +1,127 @@
+package internal.data_access
+import internal.data_access.DataHttpHandler
+import internal.data_access.DataCodec
+import internal.data_access.DataEditor
+import internal.data_access.DataDecision
+import internal.data_access.JobEngine
+import internal.application.LeaseSigner
+import internal.security.Tokens
+import internal.state.StateStore
+import runtime.protocol.AccessLease
+import runtime.protocol.DataState
+import application.protocol.HttpRequest
+import java.lang.System
+import java.util.concurrent.locks.ReentrantLock
+
+// Authoritative authorization, fencing and transactional record/job policy.
+class DataPlane implements DataHttpHandler {
+    private StateStore store
+    private LeaseSigner signer
+    private String operator
+    private String app
+    private JobEngine jobs
+    private ReentrantLock lock
+    public constructor(StateStore store, String keyFile, String operator, String app, Long leaseMs, Int maxJobs) {
+        if (!DataCodec.key(app) || operator.length < 32 || operator.length > 1024 || leaseMs < 500L || leaseMs > 30000L || maxJobs < 1 || maxJobs > 128) { throw "DATA_INPUT: invalid data service settings" }
+        this.store = store
+        this.signer = new LeaseSigner(keyFile)
+        this.operator = operator
+        this.app = app
+        this.jobs = JobEngine(app, leaseMs, maxJobs, 3)
+        this.lock = new ReentrantLock()
+        DataCodec.state(this.store.read().value())
+    }
+    public Byte[] handle(Byte[] bytes) {
+        this.lock.lock()
+        try {
+            var request = DataCodec.request(bytes)
+            var path = DataCodec.path(request)
+            if (path == "/healthz" && request.getMethod() == "GET") { return DataCodec.text(200, "alive") }
+            if (path == "/version" && request.getMethod() == "GET") { return DataCodec.text(200, "1.0.0") }
+            var prefix = "/v1/apps/" + this.app
+            if (!path.startsWith(prefix + "/")) { return DataCodec.text(404, "unknown application") }
+            var authorization = DataCodec.header(request, "Authorization")
+            if (!authorization.startsWith("Bearer ")) { throw "DATA_AUTH: workload or operator credential required" }
+            var credential = authorization.substring(7)
+            var actor = DataCodec.operator(this.app)
+            var operator = Tokens.matches(this.operator, credential)
+            if (!operator) {
+                actor = this.signer.verifyAccess(credential)
+                if (actor.getAppId() != this.app) { throw "DATA_DENIED: wrong application grant" }
+            }
+            var write = operator
+            var user = DataCodec.header(request, "X-Enois-User-Authorization")
+            if (user.startsWith("Bearer ")) { write = write || Tokens.matches(this.operator, user.substring(7)) }
+            var route = path.substring(prefix.length)
+            for (var retry = 0; retry < 16; retry++) {
+                var read = this.store.read()
+                var state = DataCodec.state(read.value())
+                var edit = new DataEditor(state)
+                var fenced = false
+                if (!operator) {
+                    var fence = DataCodec.fence(state, actor.getNodeId())
+                    var comparison = DataCodec.compare(actor, fence)
+                    if (comparison < 0 || (comparison == 0 && actor.getSessionId() != fence.getSessionId())) { throw "DATA_CONFLICT: workload generation replaced" }
+                    if (comparison > 0) {
+                        if (fence.getNodeId().length == 0 && state.getFencesCount() >= 128) { throw "DATA_CAPACITY: workload fence capacity reached" }
+                        edit.fence(DataCodec.fenced(actor)); fenced = true
+                    }
+                }
+                var result = this.records(route, request, actor, state, edit, write)
+                if (route == "/metrics" && request.getMethod() == "GET") {
+                    if (!operator) { throw "DATA_DENIED: operator metrics credential required" }
+                    var queued = 0
+                    var running = 0
+                    var oldest = 0L
+                    for (var i = 0; i < state.getJobsCount(); i++) {
+                        var job = state.getJobs(i)
+                        if (job.getStatusValue() == 1) {
+                            queued = queued + 1
+                            var age = System.currentTimeMillis() - job.getCreatedUnixMs()
+                            if (age > oldest) { oldest = age }
+                        }
+                        if (job.getStatusValue() == 2) { running = running + 1 }
+                    }
+                    result = DataDecision(200, DataCodec.text(200, "enois_jobs_queued " + queued + "\nenois_jobs_running " + running + "\nenois_oldest_queue_ms " + oldest + "\nenois_store_owners 1\nenois_jdbc_connections 0"), false)
+                }
+                if (result.status == 0) { result = this.jobs.handle(route, request, actor, state, edit, write) }
+                if (!result.changed && !fenced) { return result.response }
+                if (this.store.comparePut(read.revision(), edit.bytes())) { return result.response }
+            }
+            throw "DATA_CONFLICT: store busy; retry same operation ID"
+        } catch (String error) {
+            if (error.startsWith("DATA_AUTH:") || error.startsWith("APP_AUTH:")) { return DataCodec.text(401, "valid credential required") }
+            if (error.startsWith("DATA_DENIED:")) { return DataCodec.text(403, error) }
+            if (error.startsWith("DATA_CONFLICT:")) { return DataCodec.text(409, error) }
+            if (error.startsWith("DATA_CAPACITY:")) { return DataCodec.text(503, error) }
+            if (error.startsWith("DATA_INPUT:")) { return DataCodec.text(400, error) }
+            return DataCodec.text(503, "data operation unavailable")
+        } finally { this.lock.unlock() }
+    }
+    private DataDecision records(String route, HttpRequest request, AccessLease actor, DataState state, DataEditor edit, Bool write) {
+        if (route != "/ready" && !route.startsWith("/records/")) { return DataDecision(0, new Byte[0], false) }
+        if (actor.getAudience() != "operator" && !(actor.getAudience() == "data" && DataCodec.role(actor, "backend-replica"))) { throw "DATA_DENIED: backend data grant required" }
+        if (route == "/ready") { return DataDecision(200, DataCodec.text(200, "ready"), false) }
+        var key = route.substring(9)
+        if (!DataCodec.key(key)) { throw "DATA_INPUT: invalid record key" }
+        var item = DataCodec.record(state, key)
+        var method = request.getMethod()
+        if (method == "GET") {
+            if (item.getVersion() == 0L) { return DataDecision(404, DataCodec.text(404, "record not found"), false) }
+            return DataDecision(200, DataCodec.reply(200, item.getValue().toByteArray(), "application/octet-stream"), false)
+        }
+        if (!write) { throw "DATA_DENIED: test user write capability required" }
+        if (method == "PUT") {
+            var body = request.getBody().toByteArray()
+            if (body.length > 65536) { throw "DATA_INPUT: record exceeds 64 KiB" }
+            if (item.getVersion() == 0L && state.getRecordsCount() >= 256) { throw "DATA_CAPACITY: record capacity reached" }
+            edit.record(DataCodec.record(key, body, state.getRecordSequence() + 1L))
+            return DataDecision(200, DataCodec.text(200, "stored"), true)
+        }
+        if (method == "DELETE") {
+            edit.remove(key)
+            return DataDecision(204, DataCodec.reply(204, new Byte[0], "application/octet-stream"), item.getVersion() > 0L)
+        }
+        return DataDecision(405, DataCodec.text(405, "method not allowed"), false)
+    }
+}

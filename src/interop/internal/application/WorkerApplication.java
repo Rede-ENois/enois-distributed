@@ -28,7 +28,7 @@ public final class WorkerApplication implements AutoCloseable {
     }
     public static void validateConfiguration(String mode, String configuredBackend, String dataEndpoint) {
         if (!mode.equals("example") && !mode.equals("http")) throw new IllegalArgumentException("APP001: WORKER_APP_MODE must be example or http");
-        if (mode.equals("example")) HttpFrames.base(dataEndpoint);
+        if (mode.equals("example") && !dataEndpoint.isEmpty()) HttpFrames.base(dataEndpoint);
         if (mode.equals("http")) {
             var endpoint = new Endpoint(configuredBackend);
             if (!endpoint.host().equals("127.0.0.1") && !endpoint.host().equals("localhost") && !endpoint.host().equals("[::1]"))
@@ -40,16 +40,18 @@ public final class WorkerApplication implements AutoCloseable {
         Assignment next = AppCodec.assignment(bytes);
         Assignment old = current.get();
         if (closed.get()) return;
-        if (next.getRevision().equals(old.getRevision()) && next.getGatewayEndpoint().equals(old.getGatewayEndpoint())) {
-            current.set(next); return;
+        if (next.getRevision().equals(old.getRevision()) && next.getGatewayEndpoint().equals(old.getGatewayEndpoint()) && next.getDataEndpoint().equals(old.getDataEndpoint()) && next.getArtifactSha256().equals(old.getArtifactSha256())) {
+            current.set(next); if(example!=null)example.token(next.getDataToken()); return;
         }
         stopAssignment();
         if (next.getRevision().isEmpty()) return;
         try {
             AppCodec.validate(next.getAppId(), next.getVersion());
+            internal.runtime.Artifacts.verify(next.getArtifactSha256());
+            if(next.getDataToken().isEmpty() || next.getDataEndpoint().isEmpty())throw new IllegalArgumentException("missing trusted data assignment");
             if (mode.equals("example")) {
                 if (!next.getVersion().equals(ExampleBackend.VERSION)) throw new IllegalArgumentException("unsupported example version; use 1.0.0");
-                example = new ExampleBackend(next.getAppId(), dataEndpoint);
+                example = new ExampleBackend(next.getAppId(), next.getDataEndpoint(), next.getDataToken());
                 backend = HttpFrames.base(example.endpoint());
             } else backend = HttpFrames.base(configuredBackend);
             var endpoint = new Endpoint(next.getGatewayEndpoint());

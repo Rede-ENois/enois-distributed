@@ -1,0 +1,61 @@
+package internal.worker
+import internal.runtime.Artifacts
+import internal.data_access.ExecutionContext
+import internal.data_access.DataClient
+import internal.data_access.DataCodec
+import internal.data_access.FixtureTransforms
+import java.lang.Runnable
+import java.lang.System
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+// One bounded worker-initiated attempt per slot; CP heartbeats never carry jobs.
+class TaskSlot implements Runnable {
+    private ExecutionContext context
+    private Int index
+    private Int delay
+    private CountDownLatch stopped
+    private AtomicBoolean closed
+    public constructor(ExecutionContext context, Int index, Int delay) {
+        this.context = context; this.index = index; this.delay = delay
+        this.stopped = new CountDownLatch(1); this.closed = new AtomicBoolean(false)
+    }
+    public void run() {
+        var client = new DataClient()
+        try {
+            while (!this.closed.get()) {
+                try {
+                    var assignment = this.context.assignment()
+                    var lease = this.context.lease(assignment)
+                    if (assignment.getTaskToken().length > 0 && this.index < lease.getSlots() && !lease.getDraining() && lease.getExpiresUnixMs() > System.currentTimeMillis()) {
+                        Artifacts.verify(assignment.getArtifactSha256())
+                        var response = client.call(assignment.getDataEndpoint(), lease.getAppId(), assignment.getTaskToken(), "POST", "/tasks/claim", DataCodec.claimRequest(1))
+                        if (response.getStatus() == 200) {
+                            var job = DataCodec.parseAttempt(response.getBody().toByteArray()).getJob()
+                            var start = System.nanoTime()
+                            var valid = true
+                            while (valid && System.nanoTime() - start < (this.delay as Long) * 1000000L) {
+                                if (this.stopped.await(250L, TimeUnit.MILLISECONDS)) { valid = false; break }
+                                assignment = this.context.assignment()
+                                var refreshed = this.context.lease(assignment)
+                                if (refreshed.getSessionId() != lease.getSessionId() || refreshed.getControllerEpoch() != lease.getControllerEpoch() || refreshed.getExpiresUnixMs() <= System.currentTimeMillis()) { valid = false }
+                                else {
+                                    var renew = client.call(assignment.getDataEndpoint(), lease.getAppId(), assignment.getTaskToken(), "POST", "/tasks/renew", DataCodec.renewal(job.getId(), job.getAttemptId()))
+                                    if (renew.getStatus() != 200) { valid = false }
+                                }
+                            }
+                            if (valid && !this.closed.get()) {
+                                var output = FixtureTransforms.run(job.getKind(), job.getInput().toByteArray())
+                                assignment = this.context.assignment()
+                                client.call(assignment.getDataEndpoint(), lease.getAppId(), assignment.getTaskToken(), "POST", "/tasks/result", DataCodec.result(job.getId(), job.getAttemptId(), output))
+                            }
+                        }
+                    }
+                } catch (String error) { /* Leases recover interrupted/unknown outcomes. No local replay. */ }
+                if (this.stopped.await(250L, TimeUnit.MILLISECONDS)) { break }
+            }
+        } finally { client.close() }
+    }
+    public void close() { if (this.closed.compareAndSet(false, true)) { this.stopped.countDown() } }
+}

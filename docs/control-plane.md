@@ -259,17 +259,23 @@ etcd to verify failure and recovery, and checks worker membership, abrupt worker
 shutdown, CP restart/rejoin, and control-plane shutdown. Logs and data remain under `target/etcd-smoke.*` for inspection. The minimal etcd protobuf
 subset records its upstream schema sources in [`kv.proto`](../proto/etcd/kv.proto).
 
-## Assign applications to joined workers
+## Grant roles and reconcile applications
 
-M2 adds `enoisctl deploy APP_ID VERSION WORKER_ID[,WORKER_ID...]`,
-`enoisctl deployments`, and `enoisctl undeploy APP_ID`. Configure
-`CP_GATEWAY_ENDPOINT` and private `CP_GATEWAY_KEY_FILE` before starting the CP;
-`CP_TUNNEL_TTL_MS` optionally controls lease duration. Deployments require the
-administrator credential and workers already Online on this CP. Assignment and
-readiness RPCs require the worker's current live session.
+M3 requires etcd for durable application state. Configure `CP_GATEWAY_ENDPOINT`,
+private `CP_GATEWAY_KEY_FILE` and `CP_DATA_KEY_FILE`; register a trusted data-service
+endpoint. Grant node roles separately from enrollment, then deploy using
+`enoisctl deploy APP VERSION CANDIDATES [COUNT [DATA_SERVICE]]`.
+`deployments` shows readiness; `platform` shows grants, discovery and desired state;
+`drain`, `resume`, `rollback` and `undeploy` update policy.
 
-The [application guide](applications.md) covers the generic backend/data example,
-gateway, tokens, configuration, and failure semantics. M2 assignments are in
-memory, not shared/durable in etcd. Reissue deployments after CP restart. Gateway
-HTTP routing does not call the CP synchronously. These settings also work in
-managed mode and are persisted by service setup; key bytes stay in a private file.
+`CP_CONTROLLER_LEASE_MS` defaults to 10000 (3000–60000),
+`CP_READINESS_GRACE_MS` to 5000 (500–60000). Controller ownership is fenced through
+etcd CAS. Pin worker/deployment traffic to its recorded owner. Desired state
+survives CP restart; worker sessions/readiness are rebuilt. Short-lived gateway/data
+grants expire no later than controller ownership, even if `CP_TUNNEL_TTL_MS` is
+longer. Gateway request routing does not call the CP synchronously.
+
+See [application operations](applications.md) for executable setup, all grants,
+artifact checks, recovery and data/job/media APIs. Settings are persisted during
+managed service setup; key bytes remain in private trusted files. M1 membership
+without application execution retains its external-etcd-independent semantics.

@@ -12,7 +12,10 @@ public final class ExampleBackend implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final HttpClient client = HttpFrames.client();
-    public ExampleBackend(String app, String dataEndpoint) {
+    private final internal.data_access.DataClient access = new internal.data_access.DataClient();
+    private volatile String token;
+    public ExampleBackend(String app, String dataEndpoint, String token) {
+        this.token=token;
         HttpFrames.serverLimits();
         URI data = HttpFrames.base(dataEndpoint);
         AppCodec.validate(app, VERSION);
@@ -25,10 +28,10 @@ public final class ExampleBackend implements AutoCloseable {
                 HttpResponse response;
                 if (path.equals("/version")) response = HttpFrames.response(200, VERSION+"\n");
                 else if (path.equals("/healthz")) {
-                    var dependency = HttpFrames.forward(client, data, HttpRequest.newBuilder().setMethod("GET").setPath("/healthz").build(), System.currentTimeMillis()+1000);
+                    var dependency = access.call(dataEndpoint,app,this.token,"GET","/ready",new byte[0]);
                     response = HttpFrames.response(dependency.getStatus() == 200 ? 200 : 503, dependency.getStatus() == 200 ? "ready\n" : "data service unavailable\n");
-                } else if (path.matches("/records/[A-Za-z0-9._-]{1,128}")) {
-                    try { response = HttpFrames.forward(client, data, HttpFrames.request(exchange, "/v1/apps/"+app+path), System.currentTimeMillis()+4000); }
+                } else if (path.matches("/(records|posts|jobs)/[A-Za-z0-9._-]{1,128}(/cancel)?") || path.equals("/jobs") || path.matches("/media/quarantine/[A-Za-z0-9._-]{1,128}")) {
+                    try { response = access.backend(dataEndpoint,app,this.token,HttpFrames.request(exchange, path+(exchange.getRequestURI().getRawQuery()==null?"":"?"+exchange.getRequestURI().getRawQuery()))); }
                     catch (IllegalArgumentException e) { response = HttpFrames.response(413, "request too large\n"); }
                 } else response = HttpFrames.response(404, "example routes: /healthz, /version, /records/KEY\n");
                 HttpFrames.send(exchange, response);
@@ -36,6 +39,7 @@ public final class ExampleBackend implements AutoCloseable {
         });
         server.start();
     }
+    public void token(String token){this.token=token;}
     public String endpoint() { return "http://127.0.0.1:"+server.getAddress().getPort(); }
-    public void close() { server.stop(0); executor.shutdownNow(); client.close(); }
+    public void close() { server.stop(0); executor.shutdownNow(); client.close(); access.close(); }
 }

@@ -2,6 +2,7 @@ package internal.control.registry
 
 import internal.control.registry.NodeSession
 import internal.control
+import internal.runtime.Artifacts
 import internal.control.NodeCodec
 import internal.control.NodeListCodec
 import internal.security.WorkerCredentials
@@ -17,6 +18,7 @@ class NodeRegistry {
     private Int intervalMs
     private Int timeoutMs
     private WorkerCredentials enrollments
+    private Long generation
     private String adminToken
 
     public constructor(Int intervalMs, Int timeoutMs, WorkerCredentials enrollments, String adminToken) {
@@ -30,6 +32,7 @@ class NodeRegistry {
         Tokens.requireAdminToken(adminToken)
         this.enrollments = enrollments
         this.adminToken = adminToken
+        this.generation = 0L
     }
 
     public GrpcResponse enroll(Byte[] request) {
@@ -65,6 +68,7 @@ class NodeRegistry {
             instanceId = message.getInstanceId()
             address = message.getAddress()
             token = message.getEnrollmentToken()
+            if (message.getRuntimeDigest().length > 0 && !Artifacts.validDigest(message.getRuntimeDigest())) { throw "NODE001: invalid runtime digest" }
             validateNodeId(nodeId)
             validateNodeId(instanceId)
             validateNodeText(address, 256)
@@ -88,8 +92,10 @@ class NodeRegistry {
             }
             var now = System.currentTimeMillis()
             var session = UUID.randomUUID().toString()
+            this.generation = this.generation + 1L
+            var digest = NodeCodec.registration(request).getRuntimeDigest()
             this.nodes.put(nodeId, NodeSession(nodeId, instanceId, address, session,
-                now, now, System.nanoTime(), false, "awaiting heartbeat"))
+                now, now, System.nanoTime(), false, "awaiting heartbeat", this.generation, digest))
             return this.registered(session)
         } finally {
             this.lock.unlock()
@@ -124,7 +130,7 @@ class NodeRegistry {
                 return GrpcResponse(10, "session expired or replaced; register again", new Byte[0])
             }
             this.nodes.put(nodeId, NodeSession(current.nodeId, current.instanceId, current.address,
-                current.sessionId, current.registered, System.currentTimeMillis(), now, healthy, detail))
+                current.sessionId, current.registered, System.currentTimeMillis(), now, healthy, detail, current.generation, current.digest))
             return GrpcResponse(0, "", new Byte[0])
         } finally {
             this.lock.unlock()
@@ -186,6 +192,24 @@ class NodeRegistry {
         } finally { this.lock.unlock() }
     }
 
+    public Long sessionGeneration(String nodeId, String sessionId) {
+        this.lock.lock()
+        try {
+            var node = this.nodes.get(nodeId)
+            if (node == null) { return 0L }
+            if (node.sessionId != sessionId || !this.online(node, System.nanoTime())) { return 0L }
+            return node.generation
+        } finally { this.lock.unlock() }
+    }
+    public String digest(String nodeId) {
+        this.lock.lock()
+        try {
+            var node = this.nodes.get(nodeId)
+            if (node == null) { return "" }
+            return node.digest
+        } finally { this.lock.unlock() }
+    }
+
     private GrpcResponse registered(String sessionId) {
         return GrpcResponse(0, "", NodeCodec.registered(sessionId, this.intervalMs, this.timeoutMs))
     }
@@ -195,8 +219,8 @@ class NodeRegistry {
     }
 
     private Byte[] snapshot(NodeSession node, Long now) {
-        return NodeCodec.node(node.nodeId, node.instanceId, node.address, this.online(node, now),
-            node.registered, node.lastSeen, node.agentHealthy, node.detail)
+        return NodeCodec.digestNode(NodeCodec.node(node.nodeId, node.instanceId, node.address, this.online(node, now),
+            node.registered, node.lastSeen, node.agentHealthy, node.detail), node.digest)
     }
 }
 

@@ -1,3 +1,7 @@
+import internal.runtime.PlatformEditor
+import internal.runtime.PlatformCodec
+import internal.state.MemoryStateStore
+import internal.state.StateStore
 import internal.application.DeploymentController
 import internal.application.AppCodec
 import internal.application.ApplicationProbe
@@ -9,11 +13,15 @@ import kof.time
 test "deployment admission requires a live joined worker and fences stale session reports" {
     var store = NodeProbe.store(60000L)
     var registry = NodeRegistry(1000, 10000, store, NodeProbe.adminToken())
-    var controller = DeploymentController(registry, NodeProbe.adminToken(), "http://127.0.0.1:50061", ApplicationProbe.keyFile(), 30000L)
+    var key = ApplicationProbe.keyFile()
+    var controller = DeploymentController(registry, NodeProbe.adminToken(), "http://127.0.0.1:50061", key, key, 30000L, new MemoryStateStore() as StateStore, "cp-test", "http://127.0.0.1:50051")
     assert(controller.list(AppCodec.listRequest("wrong")).code == 16)
     assert(controller.assignment(AppCodec.workerRequest("missing", "missing-session")).code == 5)
     assert(controller.deploy(AppCodec.deployRequest("wrong", "demo", "1.0.0", "worker-a")).code == 16)
-    assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a")).code == 9)
+    assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a")).code == 7)
+    assert(controller.grant(PlatformCodec.grantRequest(NodeProbe.adminToken(), "worker-a", "backend-replica", "trusted", 1, "none", "demo", "1.0.0")).ok())
+    assert(controller.grant(PlatformCodec.grantRequest(NodeProbe.adminToken(), "data-01", "data-service", "trusted", 1, "none", "demo", "1.0.0")).ok())
+    assert(controller.service(PlatformCodec.serviceRequest(NodeProbe.adminToken(), "data-01", "http://127.0.0.1:8090", "1.0.0")).ok())
     var token = store.issue("worker-a").getToken()
     var session = NodeCodec.session(registry.register(NodeCodec.register("worker-a", "instance-a", "", token)).payload).getSessionId()
     var created = controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a"))
@@ -21,7 +29,7 @@ test "deployment admission requires a live joined worker and fences stale sessio
     var revision = AppCodec.deployment(created.payload).getRevision()
     var same = controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a"))
     assert(AppCodec.deployment(same.payload).getRevision() == revision)
-    assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "other", "1.0.0", "worker-a")).code == 9)
+    assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "other", "1.0.0", "worker-a")).code == 7)
     assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a,worker-a")).code == 3)
     assert(controller.assignment(AppCodec.workerRequest("worker-a", "wrong-session")).code == 10)
     var assigned = controller.assignment(AppCodec.workerRequest("worker-a", session))
@@ -47,4 +55,37 @@ test "tunnel credentials reject tampering expiry excessive lifetime and public k
 
 test "HTTP backend adapter checks versions limits response allocation and deadlines after headers", "integration" {
     assert(ApplicationProbe.httpLimits())
+}
+
+test "shared control state fences a competing controller and survives owner replacement" {
+    var enrollments = NodeProbe.store(60000L)
+    var registry = NodeRegistry(1000, 10000, enrollments, NodeProbe.adminToken())
+    var key = ApplicationProbe.keyFile()
+    var durable = new MemoryStateStore()
+    var owner = DeploymentController(registry, NodeProbe.adminToken(), "http://127.0.0.1:50061", key, key, 30000L, durable as StateStore, "cp-a", "http://127.0.0.1:50051")
+    assert(owner.grant(PlatformCodec.grantRequest(NodeProbe.adminToken(), "replica", "backend-replica", "community", 1, "none", "demo", "1.0.0")).code == 7)
+    assert(owner.grant(PlatformCodec.grantRequest(NodeProbe.adminToken(), "replica", "backend-replica", "trusted", 1, "none", "demo", "1.0.0")).ok())
+    assert(owner.grant(PlatformCodec.grantRequest(NodeProbe.adminToken(), "data-01", "data-service", "trusted", 1, "none", "demo", "1.0.0")).ok())
+    assert(owner.service(PlatformCodec.serviceRequest(NodeProbe.adminToken(), "data-01", "http://127.0.0.1:8090", "1.0.0")).ok())
+    var credential = enrollments.issue("replica").getToken()
+    var session = NodeCodec.session(registry.register(NodeCodec.register("replica", "instance", "", credential)).payload).getSessionId()
+    assert(owner.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "replica")).ok())
+    assert(owner.grant(PlatformCodec.grantRequest(NodeProbe.adminToken(), "replica", "backend-replica", "trusted", 1, "none", "demo", "1.0.0,2.0.0")).ok())
+    assert(owner.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "2.0.0", "replica")).ok())
+    assert(owner.rollback(PlatformCodec.rollbackRequest(NodeProbe.adminToken(), "demo")).ok())
+    assert(AppCodec.assignment(owner.assignment(AppCodec.workerRequest("replica", session)).payload).getVersion() == "1.0.0")
+    var follower = DeploymentController(registry, NodeProbe.adminToken(), "http://127.0.0.1:50061", key, key, 30000L, durable as StateStore, "cp-b", "http://127.0.0.1:50052")
+    assert(follower.assignment(AppCodec.workerRequest("replica", session)).code == 9)
+    var saved = PlatformCodec.state(follower.inspect(PlatformCodec.inspect(NodeProbe.adminToken())).payload)
+    assert(saved.getGrantsCount() == 2)
+    assert(saved.getDeploymentsCount() == 1)
+    assert(saved.getControllerEpoch() == 1L)
+    var expired = new PlatformEditor(saved)
+    expired.owner("lost-owner", "cp-a", "http://127.0.0.1:50051", 1L, 0L)
+    assert(durable.comparePut(durable.read().revision(), expired.bytes()))
+    assert(follower.assignment(AppCodec.workerRequest("replica", session)).ok())
+    assert(owner.assignment(AppCodec.workerRequest("replica", session)).code == 9)
+    var restored = PlatformCodec.state(follower.inspect(PlatformCodec.inspect(NodeProbe.adminToken())).payload)
+    assert(restored.getControllerEpoch() == 2L)
+    assert(restored.getDeployments(0).getVersion() == "1.0.0")
 }

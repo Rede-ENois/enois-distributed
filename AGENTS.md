@@ -30,9 +30,9 @@ probe falsifies one, update this file.
 
 - Runtime names are `enois-cp` (control-plane node), `enois-worker` (worker node),
   `enoisctl` (administration client), `enois-gateway` (REST ingress/tunnels),
-  and `enois-example-data` (replaceable trusted persistent data example). Use these names for launchers, app
+  `enois-data` (trusted record/job/media APIs), and `enois-example-data` (legacy M2 fixture). Use these names for launchers, app
   directories, and build outputs. Environment prefixes are `CP_*` (including
-  the CP destination used by workers/CLI), `WORKER_*`, `GATEWAY_*`, `EXAMPLE_*`,
+  the CP destination used by workers/CLI), `WORKER_*`, `GATEWAY_*`, `DATA_*`, `EXAMPLE_*`,
   and `ETCD_*`. The M0
   `box` source/wire namespace is legacy bootstrap code, not another node role.
 
@@ -45,8 +45,8 @@ probe falsifies one, update this file.
   `internal.control.testing` under `tests/interop/internal/control/testing`.
   Keep the generated protobuf package `control.protocol` and gRPC wire names
   independent from implementation package moves. `src/api`, `src/cmd`, and
-  the `reconciler`, `routing`, and data-access directories remain
-  reserved for later work. M2 assignments live in `internal.application`, gateway
+  the `reconciler` and `routing` directories remain
+  reserved for later work. M3 data/job policy lives in `internal.data_access`. Assignments live in `internal.application`, gateway
   policy, sessions, queues and lifecycle in `internal.gateway`. Thin gateway
   HTTP/protobuf/wait helpers live in `src/interop/internal/gateway`; shared
   HTTP/crypto/example helpers remain in `src/interop/internal/application`.
@@ -55,7 +55,7 @@ probe falsifies one, update this file.
   Building a single file compiles the whole containing directory. Library
   packages (`src/engine/grpc`) therefore have no `main()`; only the app entry
   point does.
-- Separate executables live in `apps/enois-cp`, `apps/enoisctl`, `apps/enois-worker`, `apps/enois-gateway`, and `apps/enois-example-data`,
+- Separate executables live in `apps/enois-cp`, `apps/enoisctl`, `apps/enois-worker`, `apps/enois-gateway`, `apps/enois-data`, and `apps/enois-example-data`,
   outside the shared `src` root. `scripts/CompileApps.java` compiles each with `src` as a
   dependency source root; each entry point has no package (its own module root)
   and emits `Default.Main` into its own `target/enois-cp`, `target/enoisctl`, or
@@ -236,15 +236,15 @@ probe falsifies one, update this file.
   Its output still needs manual fixes for the generic `Object` inference
   rule above; treat translation as a starting point, not a source of truth.
 
-## M2 application path
+## M2 application path (historical baseline; M3 supersedes volatile state)
 
 - `proto/enois/control/v1/applications.proto` uses the stable wire namespace
   `enois.application.v1` and generated Java package `application.protocol`.
   RPC is `GetAssignment`, avoiding a protoc service-method/message-name collision.
-- Application desired state and latest readiness reports are deliberately CP-local
-  in M2. Pin workers/deploy commands to one CP; redeploy after restart. Do not
-  claim durable reconciliation, global fencing, arbitrary artifact downloads,
-  production database integration, or M3/M4 HA.
+- Original M2 desired state/readiness were CP-local and needed redeploy after
+  restart. M3 supersedes that limitation through the durable controller described
+  below. Global session HA, arbitrary artifact downloads and production database
+  integration are still outside the delivered fixture.
 - Worker applications are opt-in with `WORKER_APPS_ENABLED=true`. Assignment/health
   polling, heartbeat, and request tunnel have separate owner threads. The bundled
   backend is version `1.0.0`, independent of platform release version; `http` mode
@@ -255,22 +255,22 @@ probe falsifies one, update this file.
   the client supplies shared test-write authorization. This is a trusted-network
   example with public reads, not production caller/data authorization.
 - Linked Java runtime must include `jdk.httpserver` for gateway and example HTTP
-  listeners. Build/release loops include all five executables.
+  listeners. Build/release loops include all six executables.
 - Kof foreign generic constructors/methods need erased arguments: use
   `new AtomicReference<String>("" as Object)` and `set(value as Object)`;
   an inferred String constructor emits `NoSuchMethodError`. Nullable retrieval
   from `Map<String, Byte[]>` needs explicit `as Byte[]` after null checks or
   Kof emits Object operands and the JVM rejects the method with VerifyError.
-- `scripts/test.sh` runs the 58-test Kof suite, installed-runtime probe, and
-  `scripts/test-application.py` process acceptance. The process script also accepts
+- `scripts/test.sh` runs the 61-test Kof suite, installed-runtime probe, and
+  `scripts/test-application.py` M3 process acceptance. The script also accepts
   an extracted runtime path and never configures host services. Keep both README
   versions, application operations, system design, and milestone status consistent.
 
-## Planned M3 roles and Java integration
+## M3 roles and planned Java integration
 
 - `docs/system/backend_execution.md` and the canonical milestone plan distinguish
   trusted frontend backend replicas, media processing/serving and task workers.
-  These are proposed roles, not current commands or implemented runtime policy.
+  M3 implements the trusted generic roles; production Java/community behavior remains later work.
 - Sequence: validate M2; implement M3 with generic trusted fixtures; integrate the
   real Java backend/frontend after M3 and before M4; gate external community work
   on M4. Keep proposed design separate from implemented runtime and acceptance status.
@@ -302,3 +302,50 @@ probe falsifies one, update this file.
   typed cleanup helpers (`finishRequest`, `endPoll`) keep policy easy to inspect.
   Nullable locals cannot be assigned literal null (SEM048); construct and store
   a replacement or re-read a nullable map lookup instead.
+
+
+## M3 runtime boundaries
+
+- Durable platform metadata uses `internal.runtime.EtcdStateStore` and one bounded
+  `PlatformState` CAS document. `DeploymentController` owns role/trust/version
+  validation, leased controller epochs, placement, cooldown and assignment policy.
+  Sessions/readiness remain CP-local; never claim transparent CP failover.
+- New backend/data/task profiles fail closed on missing roles, audiences or
+  generations. Keep gateway and task/data credentials distinct. CP/data keys stay
+  on their trusted services; workers receive expiring grants only. Grants cannot
+  outlive controller ownership. Authorization changes have bounded expiry.
+- `enois-data` owns `JournalStateStore` under `src/interop/internal/state`.
+  Data authorization, transactional record/job intent, attempt leases, retries,
+  validation and media publication are Kof in `src/internal/data_access`.
+  Java helpers provide codecs, crypto, HTTP/file I/O and deterministic fixture
+  transforms. Replicas/helpers never open authoritative stores or DB connections.
+- Tasks are worker-initiated claims through `TaskSlot` on a separate channel from
+  frontend tunnels. One attempt per granted slot, max 16; no recursive offload.
+  Helper loss leaves bounded durable work while REST records remain available.
+- `scripts/test-application.py` uses isolated real etcd, two active replicas plus a
+  spare, one two-slot helper and abrupt restarts. Set `ETCD_BIN`, or it downloads
+  pinned checked v3.6.5 into `target/`. Extracted releases run the same acceptance.
+- Kof foreign overload selection can choose the first same-arity Java method
+  regardless of parameter types. Use distinct codec names (`parseClaim`,
+  `claimRequest`, `parseAttempt`, `attemptBytes`). Avoid repeated simple Kof class
+  names across packages: data-node shutdown uses `DataNodeShutdown`, distinct
+  from legacy `DataShutdown`. Both constraints were caught by actual builds.
+
+
+## M4 dedicated data-node design
+
+- `enois-data` hosts the trusted Data Access service and is a dedicated data-plane
+  node, separate from CP voters, backend replicas and task workers. M3's
+  administrator `data-service` endpoint record is not an authenticated process
+  join or heartbeat. Do not claim that lifecycle is already implemented.
+- M4 must add CP-approved, data-node-scoped bootstrap/join, service identity,
+  liveness/storage readiness, restart/rejoin, drain and revocation. Adding a data
+  node must not add an etcd/CP voter or reuse worker/CP admission authority.
+- Multiple data nodes may belong to one logical database group, but one node
+  owns its authoritative write path while writable. Standby/read/API roles do not
+  gain independent write authority. Promotion requires storage-enforced authority
+  epochs that fence old primaries; CP discovery/lease changes alone are insufficient.
+  Preserve this boundary for records, jobs, media publication and migrations.
+- See `docs/system/data_plane.md` and the M4 milestone for acceptance. The M3
+  single-owner journal is not a replicated adapter; replicas/workers still use
+  Data Access APIs without DB credentials or direct connectivity.

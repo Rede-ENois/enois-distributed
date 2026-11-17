@@ -44,7 +44,7 @@ can serve the same backend through a gateway and trusted data service.
 ## What works today
 
 The network foundation (**M0**) and worker membership milestone (**M1**) are
-implemented, together with **M2**, the first end-to-end application path. You can
+implemented, together with **M2** and **M3**: trusted replica recovery and bounded delegated jobs. You can
 start a control plane, approve a worker ID, issue its token,
 and watch the agent join, report its health, disconnect, and reconnect. Managed
 CP/etcd cluster bootstrap and token-approved CP joins are also available; see the
@@ -63,7 +63,8 @@ See the [service guide](docs/services.md) for operation and foreground diagnosti
 | `enois-worker` | Runs a worker agent that connects to the CP, presents its token, sends heartbeats, and reconnects after network failures. |
 | `enoisctl` | Approves nodes, inspects membership, and deploys/inspects/removes application assignments. |
 | `enois-gateway` | Exposes HTTP APIs and routes requests through ready, worker-initiated tunnels. |
-| `enois-example-data` | Runs a generic trusted Data Access API with durable key/value storage for M2. |
+| `enois-data` | Owns authenticated record/job APIs, durable storage and verified media publication. |
+| `enois-example-data` | Retains the legacy M2 key/value fixture. |
 
 Workers initiate the connection; they need no inbound listener. A stopped worker
 becomes `OFFLINE` after the heartbeat timeout, five seconds by default. Enrollment
@@ -75,8 +76,8 @@ This is a **development implementation for trusted networks**. Managed clusters
 coordinate CP admission through etcd, while worker session ownership and automatic
 failover between CPs remain future work. The launchers use plaintext listeners;
 worker inspection is open to that network. Application deployment and routing
-use one CP and expiring tunnel credentials. Durable recovery, node certificates,
-and immediate revocation are still ahead. An `ONLINE` worker
+use one leased CP controller and expiring credentials. Desired state now survives
+CP restart; node certificates, full HA and immediate revocation remain ahead. An `ONLINE` worker
 currently means its agent is in contact; it does not mean an application backend
 is running.
 
@@ -84,7 +85,7 @@ is running.
 
 For a prebuilt application with its own Java runtime, use the
 [executable release guide](docs/releases.md). Updates to `main` publish versioned
-Linux x86_64 archives containing all five executables and their Java runtime.
+Linux x86_64 archives containing all six executables and their Java runtime.
 
 You need Linux, Bash, the official **Kof 0.7.0 JVM distribution**, **Maven 3.9+**,
 and **JDK 21+** for Maven to build from source. Built applications include their own Java runtime.
@@ -167,42 +168,38 @@ Stop the worker, wait about five seconds, and inspect it again to see `OFFLINE`.
 Restart it with its valid token to see it rejoin. Preserve the CP's enrollment
 file, `var/enois-cp/workers.properties` by default, across CP restarts.
 
-## Reach a backend through two workers
+## Run trusted replicas and helper workers
 
-Follow the [application walkthrough](docs/applications.md) to start the gateway
-and trusted example data service, enroll two workers with application execution
-enabled, and assign the bundled backend:
+The [application walkthrough](docs/applications.md) starts `enois-gateway`,
+`enois-data`, and a CP connected to etcd. Grant backend roles separately from
+worker enrollment, then deploy two replicas from a pool with a spare:
 
 ```sh
-./scripts/enoisctl deploy demo 1.0.0 worker-01,worker-02
+./scripts/enoisctl deploy demo 1.0.0 replica-a,replica-b,replica-c 2 data-01
 ./scripts/enoisctl deployments
-curl -i http://127.0.0.1:8080/apps/demo/version
-curl -i http://127.0.0.1:8080/apps/demo/records/greeting
+curl http://127.0.0.1:8080/apps/demo/version
 ```
 
-The guide includes configuration, authorized test writes, and a generic HTTP
-backend adapter. The example backend and database are replaceable: M2 proves
-that workers join the CP and serve a backend correctly. Both workers share one
-trusted persistent store. Database files and storage credentials stay there.
-The gateway routes without consulting the CP for each request.
+A lost replica is replaced from eligible spare capacity. Deployment intent, roles
+and discovery survive CP restart. Signed grants keep the request path independent
+of synchronous CP calls, with a bounded expiry during an outage.
 
-The [backend execution design](docs/system/backend_execution.md) prepares a
-small trusted REST replica pool that delegates approved media/general tasks to
-specialized nodes. Full replicas handling private application context must be
-trusted; community workers receive bounded tasks and scoped data. Both replicas
-and workers use Data Access APIs. The [data-plane direction](docs/system/data_plane.md)
-keeps DB connections, credentials and transactions exclusively in trusted data
-services; Java persistence must use those APIs before integration.
+Trusted helpers claim versioned text/media jobs directly from the data service.
+Record changes and job intent commit together; attempt leases, result validation
+and deduplication protect authoritative publication. The data service also provides
+an authenticated media range endpoint. Replicas and helpers receive no database
+credentials or direct database access.
 
-The sequence is: validate M2, implement generic role/recovery/delegation foundations
-in M3, integrate the real Java backend and frontend on trusted replicas, then pass
-M4's controls before admitting external community execution. These roles and the
-real backend integration are planned; the current examples do not implement them.
+These are generic fixtures. Next comes the real Java backend/frontend integration,
+with persistence adapted to Data Access APIs. External community execution remains
+gated on M4's identity, isolation and authorization work. The data adapter and
+gateway each have one owner; this is still a trusted development deployment.
 
-Assignments are in memory on one CP. Reissue deployments after CP restart;
-existing tunnels can serve through a CP outage until their lease expires. This
-is a trusted-network example, with durable reconciliation and production data
-services left for later milestones.
+The data service belongs to the trusted data plane and runs as its own
+`enois-data` node. M4 will add authenticated CP registration for these nodes and
+support multiple data nodes with one authoritative writer per database group.
+M3 currently records an approved endpoint; the data process does not yet join or
+heartbeat to the CP. See the [data-node design](docs/system/data_plane.md#dedicated-data-nodes-and-database-authority-m4).
 
 ## Where the project goes next
 
@@ -211,9 +208,9 @@ services left for later milestones.
 | M0 — Network foundation | gRPC client, server, load balancing, and etcd connectivity. | Implemented |
 | M1 — Workers can join | Operator approval, token-gated registration, health reports, and reconnects. | Implemented |
 | M2 — An application works end to end | Two workers serve a generic versioned backend through a gateway and shared persistent Data Access API. | Implemented |
-| M3 — Recovery and delegated execution | Durable role placement, replica recovery and bounded media/task delegation. | Planned |
+| M3 — Recovery and delegated execution | Durable role placement, replica recovery and bounded media/task delegation. | Implemented with generic fixtures |
 | Java backend integration — between M3 and M4 | Validate the real frontend, trusted Java replicas, posts/media and one delegated operation. | Planned |
-| M4 — Controlled external contributors | Node identity, authorization, revocation, isolation, HA, and operational visibility. | Planned |
+| M4 — Controlled external contributors | Node identity, registered data-node groups with one fenced database authority, authorization, isolation, HA, and operations. | Planned |
 
 Managed CP/etcd bootstrap is delivered as a foundation for the later recovery
 and HA milestones; it does not complete global worker-session failover or gateway HA.
@@ -225,7 +222,7 @@ them.
 ## Working on the project
 
 Executable entry points live in `apps/enois-cp`, `apps/enois-worker`,
-`apps/enoisctl`, `apps/enois-gateway`, and `apps/enois-example-data`.
+`apps/enoisctl`, `apps/enois-gateway`, `apps/enois-data`, and `apps/enois-example-data`.
 Shared Kof code lives in `src`: the gRPC engine under
 `engine/grpc`, membership under `internal/control/registry`, and the agent under
 `internal/worker`. ID/text validation shared by the CP and worker lives in
@@ -236,7 +233,8 @@ backend/store examples. Application assignments live in `internal/application`.
 Gateway routing, sessions, request queues and lifecycle are Kof in `internal/gateway`;
 its thin Java adapters live in `src/interop/internal/gateway`. The
 [gateway guide](docs/gateway.md) traces a frontend request to the worker-local
-backend. Wire schemas live in `proto`, and tests in `tests`.
+backend. Data authorization and job policy are Kof in `internal/data_access`, with
+storage interfaces/adapters in `src/interop/internal/state`. Wire schemas live in `proto`, and tests in `tests`.
 
 Run the complete suite with:
 
@@ -246,8 +244,9 @@ Run the complete suite with:
 
 It covers gRPC interoperability and TLS, enrollment and credential rejection,
 session expiry, partitions, reconnects, CP restart, and etcd polling. The current
-suite also runs M2 process acceptance, including two workers, shared persistence,
-CP outages, and a generic backend. Python 3 is required. For separate-process
+suite runs M3 process acceptance with real etcd, two active replicas plus a spare,
+a helper, durable jobs/media, restart recovery and overload. Python 3 is required.
+Set `ETCD_BIN` or let the test download and verify pinned etcd into `target/`. For separate-process
 checks against real etcd, install etcd v3.6, build, then run:
 
 ```sh
@@ -271,7 +270,7 @@ versions in sync, and use the milestone plan to guide scope.
 | [Executable releases](docs/releases.md) | Download and run applications, build packages, and understand automatic versions. |
 | [Control-plane guide](docs/control-plane.md) | Configure the CP, set up etcd, and use its diagnostic API. |
 | [Gateway guide](docs/gateway.md) | Trace HTTP requests through outbound worker tunnels and understand Kof policy versus Java interop. |
-| [Application guide](docs/applications.md) | Deploy on two workers, reach the backend, test shared data, and use your own HTTP backend. |
+| [Application guide](docs/applications.md) | Grant roles, deploy replicas, run delegated jobs/media and test recovery. |
 | [Worker guide](docs/workers.md) | Approve a worker, issue a token, run its agent, and troubleshoot reconnects. |
 | [gRPC engine](docs/engine/README.md) | Work with transport APIs, credentials, balancing, and interoperability limits. |
 | [Implementation plan](docs/planning/plan.md) | Follow the delivery milestones and their success criteria. |

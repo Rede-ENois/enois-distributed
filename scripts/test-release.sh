@@ -21,7 +21,7 @@ test -n "$release"
 mkdir -p "$test_dir/path" "$test_dir/home" "$test_dir/work"
 for command in bash basename dirname readlink cat; do ln -s "$(command -v "$command")" "$test_dir/path/$command"; done
 version=$(cat "$release/VERSION")
-for app in enois-cp enois-worker enoisctl enois-gateway enois-example-data; do
+for app in enois-cp enois-worker enoisctl enois-gateway enois-example-data enois-data; do
     test "$(env -i PATH="$test_dir/path" "$release/bin/$app" --version)" = "$app $version"
 done
 env -i PATH="$test_dir/path" "$release/bin/enoisctl" register-cp --help >"$test_dir/register-cp-help.log"
@@ -72,6 +72,6 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 0.2
 done
 rg -q 'status: ONLINE' "$test_dir/worker-state.log"
-printf 'Executable release passed: bundled JVM, isolated PATH, all five apps, enrollment and worker heartbeat. Logs: %s\n' "$test_dir"
+printf 'Executable release passed: bundled JVM, isolated PATH, all six apps, enrollment and worker heartbeat. Logs: %s\n' "$test_dir"
 
 python3 "$source_root/scripts/test-application.py" "$release"

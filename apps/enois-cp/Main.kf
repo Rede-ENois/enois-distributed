@@ -7,6 +7,7 @@ import box.Environment
 import internal.control.registry.NodeRegistry
 import internal.security.EnrollmentStore
 import internal.security.Tokens
+import internal.control.coordinator.EtcdKV
 import internal.control.coordinator.LocalNodeConfig
 import internal.control.coordinator.ClusterNode
 import internal.control.coordinator.ClusterNodeShutdown
@@ -69,7 +70,7 @@ main(args: String[]) {
             Environment.text("CP_ETCD_KEY", "/enois/config/message"), timeoutMs as Long)
         var box = Box(etcd, backendPort, publicPort, intervalMs, registry)
         try {
-            box.applications(applicationController(registry, adminToken))
+            box.applications(applicationController(registry, adminToken, EtcdKV(client, timeoutMs as Long, ""), Environment.text("CP_NODE_ID", "cp-01"), Environment.text("CP_ADVERTISE_ENDPOINT", "http://127.0.0.1:" + publicPort)))
             box.start()
             var hook = new Thread(BoxShutdown(box) as Runnable)
             Runtime.getRuntime().addShutdownHook(hook)

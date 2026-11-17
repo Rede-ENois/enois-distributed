@@ -5,26 +5,27 @@ The [implementation plan](../planning/plan.md) defines delivery order. The
 M0 supplies working transport and etcd connectivity; M1 adds ephemeral worker
 membership and operator-approved token enrollment. M2 adds a runnable generic
 application path with assignments, a REST gateway, outbound tunnels, and trusted
-persistent data. Later recovery/security components remain the target system.
+persistent data. M3 adds durable role-aware recovery, delegated jobs and generic
+media publication; production identity/isolation and HA remain later work.
 
 ## Boundaries
 
 | Component | Responsibility | Delivery |
 | --- | --- | --- |
 | Control Plane / Node Manager | Registration, sessions, health reports, disconnection, inspection | M1 sessions per CP; enrollment shared in managed clusters |
-| Worker agent | Outbound control calls, backend lifecycle, health/version probes, and request tunnels | M1–M2, `enois-worker` executable |
-| Deployment Controller | CP-local versioned assignments and readiness reports; durable reconciliation/rollback later | M2 implemented; M3 recovery pending |
-| Routing Controller | Gateway uses ready active tunnels and expiring assignment leases; global membership/reconciliation later | M2 bounded routing; M3 controller pending |
+| Worker agent | Outbound control calls, backend lifecycle, health/version probes, and request tunnels | M1–M3, `enois-worker` executable |
+| Deployment Controller | Durable desired state, role grants, owner epoch, placement and rollback; local readiness | M3 implemented |
+| Routing Controller | Gateway uses ready active tunnels and expiring assignment leases; generation fencing; global membership later | M3 bounded routing |
 | Gateway | REST ingress and worker-initiated unary request tunnels; independent request path | M2, `enois-gateway` executable |
-| Trusted data services | Narrow generic Data Access API and durable key/value example; database choice open | M2, `enois-example-data` executable |
-| Trusted backend replica | Own frontend REST requests and domain decisions; delegate approved operations | Planned in M3; real Java integration after M3 and before M4 |
+| Trusted data services | Authenticated record/job/media API and single-owner storage adapter; database choice open | M3, `enois-data` executable |
+| Trusted backend replica | Own frontend REST requests and domain decisions; delegate approved operations | Generic M3 fixture; real Java integration after M3 and before M4 |
 | Media/task execution | Distinct processing/serving capabilities, scoped jobs and candidate results | Generic trusted fixtures in M3; community protections in M4 |
 | Configuration Manager | Versioned configuration and policy distribution | Later |
-| Cluster Coordinator | Managed etcd bootstrap, CP admission, resumable joins, and revision-fenced membership; controller coordination later | Bootstrap/join implemented; desired-state controllers in M3–M4 |
+| Cluster Coordinator | Managed etcd bootstrap, CP admission, resumable joins, and revision-fenced membership and controller ownership | Bootstrap/join and M3 owner lease implemented; full HA in M4 |
 | Security Manager | CP-issued per-node bearer tokens now; certificates, full authorization, revocation, isolation later | Basic enrollment in M1; remaining controls in M4 |
 
 Here, the **data plane** includes the gateway, application execution and trusted
-data services. M2 uses generic worker-hosted backends; the next design separates
+data services. M3 separates generic
 trusted full backend replicas from media/general task workers. Community workers
 contact only approved operation endpoints, never etcd or the database directly.
 Logs and secrets do not imply a separate consensus system. A three-member etcd cluster tolerates one member failure;
@@ -37,9 +38,9 @@ connections, credentials and transactions. Backend replicas and workers use
 permitted Data Access APIs; adapt the existing Java persistence layer before
 integration, with no replica-side SQL exception. The CP manages identity,
 placement and versioned policy/discovery outside the normal query path.
-The [trusted data-plane direction](data_plane.md) reconciles the sketch with M2,
-defines credential and network boundaries, and sequences the M3–M4 improvements.
-That proposal is not implemented by the M2 example.
+The [trusted data-plane design](data_plane.md) reconciles the sketch with M3,
+defines credential/network boundaries and separates generic delivery from the
+production identity, database and HA work that remains.
 
 ## M0 and M1 process layout
 
@@ -161,73 +162,100 @@ sessions remain local: pin workers to their CP rather than treating this as
 transparent session failover. Cluster admission phases record setup progress,
 not a lease-based live CP health registry.
 
-Future M3–M4 work adds durable desired-state reconciliation, shared assignment state,
-controller leadership/coordination, global worker-session ownership and fencing,
-and gateway/data-service HA. The authoritative application database remains
-separate from etcd; workers receive only scoped Data Access API access.
+M3 stores desired state and service discovery in etcd, with one revision-fenced
+controller owner. Global worker-session ownership and gateway/data-service HA
+remain future work. The application store stays outside etcd, and execution
+nodes receive only scoped Data Access API grants.
 
-## M2 application path
+## Application and execution path (M3)
 
-The [application guide](../applications.md) specifies commands and limits. The
-backend/database are replaceable examples, not the final product schema or
-production database choice. An administrator assigns an app/version to already
-joined workers with `Applications/Deploy`. Workers use their current session to
-fetch assignments and report readiness. Desired state and reports are in memory
-on that CP; deployments are explicit and must be reissued after its restart.
+The [application guide](../applications.md) specifies commands, settings, limits
+and recovery procedures. Administrators grant roles, trust, capabilities, slots,
+application/version compatibility and trusted-service discovery separately from
+enrollment. Missing/legacy role profiles fail closed. Only trusted backend replicas
+receive gateway credentials. Trusted task/media helpers receive distinct task
+grants; media-origin grants authorize published reads. Community execution is gated
+on M4, even if a community grant is recorded administratively.
 
-The example backend artifact `1.0.0` is bundled with the worker and starts on a
-private ephemeral loopback listener only when assigned. Alternatively, an
-operator-installed loopback HTTP backend provides `/healthz` and `/version`.
-Health/version probes run on a separate assignment thread, leaving membership
-heartbeats independent. Closing or removing an assignment stops the owned example
-backend and tunnel; external backend process ownership stays with its operator.
+`DeploymentController` persists one bounded CAS document at
+`/enois/runtime/platform/v1`. It retains eligible placements, removes offline,
+draining or persistently unready nodes, and fills the desired count from compatible
+live candidates. A replacement bumps deployment revision/generation. A controller
+owner lease and monotonically increasing epoch fence competing CPs. Workers remain
+pinned to the owning CP; transparent session failover is not implemented. After
+restart the owner waits out the previous lease, reloads desired state and permits
+agents to rejoin. A short startup grace preserves prior placements during rejoin.
 
-The CP signs a short-lived HMAC credential for app, version, revision, worker,
-and session. The signing key is a private file shared only by CP and gateway.
-A worker initiates `WorkerTunnel/Exchange` unary long polls to the gateway,
-acknowledging the previous result and receiving the next correlated HTTP task.
-The gateway verifies credentials locally, selects recent ready tunnels by round
-robin, and applies request deadlines and queue/body limits. It contains no CP
-client and makes no synchronous CP lookup in HTTP request handling. It excludes
-idle tunnels after 2.5 seconds and enforces credential expiry. Existing requests
-can continue during a CP outage within that lease window.
+The example backend `1.0.0` starts on an ephemeral loopback listener. An alternative
+operator-installed HTTP backend must expose `/healthz` and `/version`; its process
+and artifact installation remain operator-owned. Bundled execution verifies the
+CP-pinned SHA-256 identity of the packaged worker/common jars. External artifact
+registries and arbitrary executable downloads are not implemented.
 
-HTTP flows `client -> gateway -> outbound worker tunnel -> loopback backend ->
-trusted Data Access API -> authoritative store`. Two workers access the same
-persistent data. The generic data service uses atomic durable per-key files,
-one process lock, public reads, and a shared test-write credential supplied by
-the client. Storage files and storage credentials never go to workers; the
-client's test-write authorization passes through the backend to the API. Data
-persists independently of CP or worker restarts. It is separate from etcd.
+HTTP follows `client -> gateway -> replica-initiated tunnel -> loopback backend ->
+Data Access API -> store`. Gateway policy and queues are Kof. Signed credentials
+bind audience, trusted backend role, controller epoch, node/session/grant and
+deployment generations. The gateway verifies these locally and fences older
+observed profiles. Credentials expire no later than controller ownership, bounding
+CP-independent routing. This is bounded lease authorization, not immediate global
+revocation. Readiness reports are ephemeral and independent of membership.
 
-A newer observed signed lease fences an older session/revision at the gateway,
-but disconnected credentials can live until expiry. This does not deliver
-global session ownership, immediate revocation, or consensus over application
-execution. The generic data service, gateway, and assignment owner each have one
-replica. Artifact distribution, production database integration, durable replica
-recovery, coordinated rolling updates, and HA remain M3–M4 work. The existing
-gRPC load balancer remains a control API transport, separate from HTTP routing.
+The trusted `enois-data` service exclusively owns a `StateStore` adapter. The generic
+journal uses process locking, checksums, fsync and atomic checkpoint replacement.
+Records, job intent, attempt state and verified publication share a transaction;
+none passes through the CP. Replicas have a scoped data grant plus separate test
+user-write authorization. Helpers can claim only compatible task kinds, renew
+bounded leases and submit results. They cannot read arbitrary records or publish
+objects. Node generation fences survive data-service restart.
 
-## Next execution model and integration sequence
+The versioned fixtures are `text.uppercase.v1` and `media.invert.v1`. Completion
+checks current attempt/session, lease/deadline, input revision and a trusted
+validator. Duplicate successful completion returns the stored result; an expired,
+replaced, cancelled or stale-input attempt cannot commit. Interrupted attempts
+are reclaimable within the attempt/deadline bounds. Computation may repeat; no
+exactly-once execution claim is made. Helpers pull directly over HTTP, separately
+from the gateway tunnel. A drained helper stops claiming and can finish existing
+work. With no helpers, REST remains available and jobs queue only within capacity.
 
-The [backend execution design](backend_execution.md) specifies a smaller trusted
-REST replica pool and a larger potential community execution pool. The gateway
-selects frontend replicas; replicas coordinate explicit media/general tasks
-through a trusted dispatcher. Media processing and media serving are distinct
-capabilities. The CP grants roles and reconciles placement outside request paths.
-More community workers cannot automatically execute arbitrary Java endpoints or
-resolve a shared-database bottleneck.
+The media fixture quarantines bounded PGM input, records candidates privately,
+and publishes only after validation. Authenticated GET/HEAD and a single explicit
+byte range use a separate data/media HTTP path. This generic service is not a
+large-media streamer, replicated database or production origin/CDN. Gateway and
+data service remain single owners. Legacy `enois-example-data` is retained for
+M2 diagnostics; current backend assignments use `enois-data`.
 
-Validate M2 first. M3 then provides durable role-aware placement, discovery,
-bounded task dispatch, attempt fencing/deduplication and generic media/result
-fixtures. Integrate the real Java backend and frontend on trusted replicas after
-M3 and before M4, adapting its persistence to Data Access APIs and verifying
-replica/worker operation without DB credentials or direct DB access. Inspect
-sessions, migrations, scheduled jobs, local
-files, media and the actual HTTP contract before scaling. M4 gates external
-community participation and the corresponding isolation/authorization tests.
-These are planned roles; the current M2 worker, tunnel and example data service
-have not acquired task delegation or role-based eligibility through documentation.
+## Dedicated data-node membership and authority (M4)
+
+The data service belongs to the trusted data plane and is hosted by a dedicated
+`enois-data` node. Its identity/lifecycle is separate from backend replicas,
+workers and CP voters. The CP must approve and register data nodes through their
+own admission scope, then track membership, liveness and storage readiness.
+Joining as a data node must not add an etcd member. M3 currently registers only
+an administrator-approved service endpoint; authenticated data-process join and
+heartbeat are still M4 work.
+
+M4 permits several registered data nodes in one logical database group, with a
+single authoritative writer while the group is writable. Standby/read/API nodes
+must not create independent authorities. Promotion requires a newer authority
+epoch enforced at the storage/transaction boundary so a returning or partitioned
+old primary cannot commit. When authority is uncertain, writes stop; CP metadata
+or request routing alone cannot authorize a second writer. CP controller ownership
+and database-native replication are separate from this data-node authority.
+
+The [data-node design](data_plane.md#dedicated-data-nodes-and-database-authority-m4)
+defines admission, discovery, role boundaries and failure acceptance. Replicas and
+workers continue to use Data Access APIs; application data and DB credentials
+stay outside the CP and execution nodes.
+
+## Java integration sequence
+
+M3 supplies trusted generic placement/recovery and execution fixtures. The
+[backend execution design](backend_execution.md) defines the next stage: inspect
+and integrate the actual Java backend/frontend before M4. Adapt persistence to
+Data Access APIs; replicas and helpers never receive DB connections or credentials.
+Inspect sessions, migrations, scheduled jobs, local files, media and the real HTTP
+contract before scaling. Community isolation, node identity, production user
+authorization, database adapters and service HA remain later delivery work.
 
 ## Implementation layout
 
@@ -250,8 +278,10 @@ policy and lifecycle in `src/internal/gateway`, and worker assignment orchestrat
 shared HTTP framing, signed capabilities, and the replaceable example backend
 and data store. Gateway routing, session queues, admission, deadlines and completion
 policy are Kof under `src/internal/gateway`; its thin Java HTTP/protobuf/wait
-adapters live under `src/interop/internal/gateway`. See [gateway flow and ownership](../gateway.md). The five executable modules are `apps/enois-cp`,
-`apps/enoisctl`, `apps/enois-worker`, `apps/enois-gateway`, and
+adapters live under `src/interop/internal/gateway`. See [gateway flow and ownership](../gateway.md). Data/job policy lives in `src/internal/data_access`; the durable adapter interface
+and implementations are in `src/interop/internal/state`. Runtime metadata codecs
+and the etcd adapter live in `internal/runtime`. The six executable modules are `apps/enois-cp`,
+`apps/enoisctl`, `apps/enois-worker`, `apps/enois-gateway`, `apps/enois-data`, and
 `apps/enois-example-data`; shared `src` contains no entry point. The `api`, `cmd`,
 and remaining controller directories reserve later source areas. Protobuf schemas remain under `proto`; their message packages and
 gRPC service names do not follow internal implementation package changes.

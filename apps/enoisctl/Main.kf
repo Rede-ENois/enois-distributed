@@ -1,5 +1,10 @@
 import box
+import internal.data_access.DataClient
+import internal.data_access.DataCodec
+import internal.data_access.PrivateText
 import internal.application.AppCodec
+import internal.runtime.PlatformCodec
+import java.lang.Integer
 import box.Environment
 import box.ProtoCodec
 import internal.control.NodeCodec
@@ -23,6 +28,21 @@ main(args: String[]) {
         return
     }
     var command = args[0]
+    if ((command == "jobs" && args.length == 1) || ((command == "job" || command == "cancel-job") && args.length == 2)) {
+        var data = new DataClient()
+        var route = "/jobs"
+        var verb = "GET"
+        if (args.length == 2) { route = route + "/" + args[1] }
+        if (command == "cancel-job") { route = route + "/cancel"; verb = "POST" }
+        try {
+            var reply = data.call(Environment.text("DATA_ENDPOINT", "http://127.0.0.1:8090"), Environment.text("DATA_APP_ID", "demo"),
+                PrivateText.read(Environment.text("DATA_OPERATOR_TOKEN_FILE", "")), verb, route, new Byte[0])
+            if (reply.getStatus() != 200) { println("Data API failed: " + reply.getStatus() + " " + DataCodec.bodyText(reply)); System.exit(1) }
+            if (command == "jobs") { println(DataCodec.jobsText(reply.getBody().toByteArray())) }
+            else { println(DataCodec.jobText(reply.getBody().toByteArray())) }
+        } finally { data.close() }
+        return
+    }
     var payload = new Byte[0]
     var method = ""
     var service = "enois.box.v1.Box/"
@@ -43,10 +63,42 @@ main(args: String[]) {
         service = "enois.control.v1.Enrollment/"
         method = "RegisterWorker"
         payload = NodeCodec.enroll(args[1], adminToken)
-    } else if (command == "deploy" && args.length == 4) {
+    } else if (command == "grant" && args.length >= 4 && args.length <= 8) {
+        service = "enois.runtime.v1.Platform/"
+        method = "Grant"
+        var slots = 1
+        var caps = "none"
+        var app = "demo"
+        var versions = "1.0.0"
+        if (args.length > 4) { slots = Integer.parseInt(args[4]) }
+        if (args.length > 5) { caps = args[5] }
+        if (args.length > 6) { app = args[6] }
+        if (args.length > 7) { versions = args[7] }
+        payload = PlatformCodec.grantRequest(AdminCredentials.forClient(), args[1], args[2], args[3], slots, caps, app, versions)
+    } else if ((command == "drain" || command == "resume") && args.length == 2) {
+        service = "enois.runtime.v1.Platform/"
+        method = "Drain"
+        payload = PlatformCodec.drainRequest(AdminCredentials.forClient(), args[1], command == "drain")
+    } else if (command == "data-service" && args.length == 4) {
+        service = "enois.runtime.v1.Platform/"
+        method = "RegisterDataService"
+        payload = PlatformCodec.serviceRequest(AdminCredentials.forClient(), args[1], args[2], args[3])
+    } else if (command == "platform" && args.length == 1) {
+        service = "enois.runtime.v1.Platform/"
+        method = "Inspect"
+        payload = PlatformCodec.inspect(AdminCredentials.forClient())
+    } else if (command == "rollback" && args.length == 2) {
+        service = "enois.runtime.v1.Platform/"
+        method = "Rollback"
+        payload = PlatformCodec.rollbackRequest(AdminCredentials.forClient(), args[1])
+    } else if (command == "deploy" && args.length >= 4 && args.length <= 6) {
         service = "enois.application.v1.Applications/"
         method = "Deploy"
-        payload = AppCodec.deployRequest(AdminCredentials.forClient(), args[1], args[2], args[3])
+        var replicas = 0
+        var data = ""
+        if (args.length > 4) { replicas = Integer.parseInt(args[4]) }
+        if (args.length > 5) { data = args[5] }
+        payload = PlatformCodec.deployRequest(AdminCredentials.forClient(), args[1], args[2], args[3], replicas, data)
     } else if (command == "deployments" && args.length == 1) {
         service = "enois.application.v1.Applications/"
         method = "List"
@@ -90,7 +142,9 @@ main(args: String[]) {
                 println("Inspect existing nodes and pending reservations: enoisctl cp-nodes (using the same CP_ENDPOINT and administrator credential).")
             }
             exitCode = 1
-        } else if (command == "deploy") {
+        } else if (command == "grant" || command == "drain" || command == "resume" || command == "data-service" || command == "platform") {
+            println(PlatformCodec.text(reply.payload))
+        } else if (command == "deploy" || command == "rollback") {
             println(AppCodec.deploymentText(reply.payload))
         } else if (command == "deployments" || command == "undeploy") {
             println(AppCodec.text(reply.payload))
@@ -120,7 +174,9 @@ main(args: String[]) {
 }
 
 void printControlUsage() {
-    println("Applications: enoisctl deploy APP_ID VERSION WORKER_ID[,WORKER_ID...] | deployments | undeploy APP_ID")
+    println("M3: grant NODE ROLES trusted|community [SLOTS [CAPABILITIES [APP [VERSIONS]]]] | drain NODE | resume NODE | data-service NODE URL VERSION | platform | rollback APP")
+    println("Applications: enoisctl deploy APP_ID VERSION CANDIDATE_IDS [REPLICA_COUNT [DATA_SERVICE_ID]] | deployments | undeploy APP_ID")
+    println("Data commands: jobs | job ID | cancel-job ID (DATA_ENDPOINT, DATA_APP_ID, DATA_OPERATOR_TOKEN_FILE)")
     println("Usage: enoisctl health | nodes | node NODE_ID | configure KEY VALUE | register NODE_ID | register-cp NEW_NODE_ID NEW_CP_API_URL NEW_ETCD_CLIENT_URL NEW_ETCD_PEER_URL | cp-nodes")
 }
 

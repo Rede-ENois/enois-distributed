@@ -16,7 +16,7 @@ public final class SystemService {
             "CP_POLL_INTERVAL_MS", "2000", "ETCD_TIMEOUT_MS", "1000",
             "CP_HEARTBEAT_INTERVAL_MS", "1000", "CP_OFFLINE_TIMEOUT_MS", "5000",
             "CP_JOIN_TIMEOUT_MS", "180000", "CP_TOKEN_TTL_MS", "86400000");
-    private static final Set<String> APPLICATION_SETTINGS = Set.of("CP_GATEWAY_ENDPOINT", "CP_GATEWAY_KEY_FILE", "CP_TUNNEL_TTL_MS");
+    private static final Set<String> APPLICATION_SETTINGS = Set.of("CP_GATEWAY_ENDPOINT", "CP_GATEWAY_KEY_FILE", "CP_DATA_KEY_FILE", "CP_TUNNEL_TTL_MS", "CP_CONTROLLER_LEASE_MS", "CP_READINESS_GRACE_MS");
     private final Path units, configuration, applications;
     private final Manager manager;
     record Result(int code, String output) {}
@@ -62,13 +62,15 @@ public final class SystemService {
                 // symlink that could be retargeted after root installation.
                 settings.put("ETCD_BIN", binary.toString());
             }
-            String gatewayKey = settings.get("CP_GATEWAY_KEY_FILE");
-            if (gatewayKey == null && Files.exists(saved)) gatewayKey = readEnvironment(saved).get("CP_GATEWAY_KEY_FILE");
-            if (gatewayKey != null) {
-                Path path = Path.of(gatewayKey).toAbsolutePath().normalize();
-                trustedPath(path);
-                new internal.application.LeaseSigner(path.toString());
-                settings.put("CP_GATEWAY_KEY_FILE", path.toString());
+            for (String setting : List.of("CP_GATEWAY_KEY_FILE", "CP_DATA_KEY_FILE")) {
+                String key = settings.get(setting);
+                if (key == null && Files.exists(saved)) key = readEnvironment(saved).get(setting);
+                if (key != null) {
+                    Path path = Path.of(key).toAbsolutePath().normalize();
+                    trustedPath(path);
+                    new internal.application.LeaseSigner(path.toString());
+                    settings.put(setting, path.toString());
+                }
             }
         } catch (IOException error) { throw new IllegalStateException("SERVICE001: cannot verify service executable/key paths", error); }
         var service = new SystemService(Path.of("/etc/systemd/system"), Path.of("/etc/enois"),

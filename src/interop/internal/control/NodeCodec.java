@@ -21,7 +21,7 @@ public final class NodeCodec {
     }
     public static byte[] register(String nodeId, String instanceId, String address, String token) {
         return RegisterNodeRequest.newBuilder().setNodeId(nodeId).setInstanceId(instanceId)
-                .setAddress(address).setEnrollmentToken(token).build().toByteArray();
+                .setAddress(address).setEnrollmentToken(token).setRuntimeDigest(internal.runtime.Artifacts.digest()).build().toByteArray();
     }
     public static byte[] enroll(String nodeId, String adminToken) {
         return RegisterWorkerRequest.newBuilder().setNodeId(nodeId).setAdminToken(adminToken).build().toByteArray();
@@ -56,6 +56,7 @@ public final class NodeCodec {
                 .setRegisteredUnixMs(registered).setLastSeenUnixMs(lastSeen)
                 .setAgentHealthy(healthy).setDetail(detail).build().toByteArray();
     }
+    public static byte[] digestNode(byte[] bytes,String digest){return nodeMessage(bytes).toBuilder().setRuntimeDigest(digest).build().toByteArray();}
     public static Node nodeMessage(byte[] bytes) { return decode(Node.parser(), bytes); }
     public static String nodeText(byte[] bytes) { return nodeMessage(bytes).toString(); }
     public static String listText(byte[] bytes) { return decode(ListNodesResponse.parser(), bytes).toString(); }

@@ -1,0 +1,21 @@
+import box.Environment
+import internal.data_access.DataNode
+import internal.data_access.DataNodeShutdown
+import java.lang.Runtime
+import java.lang.Thread
+import java.lang.Runnable
+main(args: String[]) {
+    if (args.length == 1 && args[0] == "--help") {
+        println("Usage: enois-data (DATA_KEY_FILE and DATA_OPERATOR_TOKEN_FILE required; DATA_DIR=var/data, DATA_APP_ID=demo, DATA_PORT=8090)")
+        return
+    }
+    if (args.length != 0) { throw "DATA_INPUT: use enois-data --help" }
+    var node = DataNode(Environment.text("DATA_HOST", "127.0.0.1"), Environment.number("DATA_PORT", 8090, 0, 65535),
+        Environment.text("DATA_DIR", "var/data"), Environment.text("DATA_APP_ID", "demo"),
+        Environment.text("DATA_KEY_FILE", ""), Environment.text("DATA_OPERATOR_TOKEN_FILE", ""),
+        Environment.number("DATA_ATTEMPT_LEASE_MS", 1500, 500, 30000) as Long, Environment.number("DATA_MAX_JOBS", 128, 1, 128))
+    try {
+        Runtime.getRuntime().addShutdownHook(new Thread(DataNodeShutdown(node) as Runnable))
+        node.run()
+    } finally { node.close() }
+}

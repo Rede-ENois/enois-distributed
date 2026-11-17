@@ -50,52 +50,56 @@ with automatic patch versions. See the [release guide](../releases.md).
   worker loss, undeploy, and generic backend acceptance tests.
 - [x] Deploy/list/undeploy, per-worker assignments, session-gated readiness reports.
 
-See [application operations](../applications.md). M2 uses volatile assignments
-and one CP/gateway/data service; it does not complete M3's recovery controller.
+See [application operations](../applications.md). M3 supersedes the original M2
+volatile-assignment limitation; gateway/data service still have single owners.
 
-The [trusted data-plane proposal](../system/data_plane.md), based on
-[arch.png](../assets/arch.png), records the M2 follow-up design. Its runtime
-changes are assigned to M3–M4 below; M2's example stays generic.
+The [trusted data-plane design](../system/data_plane.md), based on
+[arch.png](../assets/arch.png), records the implemented generic M3 boundary and
+the production work that remains.
 
-## Before M3 — M2 validation and execution design
+## M2 validation and execution design (delivered)
 
-- [ ] Preserve a green M2 suite and extracted-release acceptance baseline before
-  starting M3; investigate real failures without treating examples as production
-  Java/frontend/media integration evidence.
-- [x] Record the [backend replica/media/delegation design](../system/backend_execution.md)
-  and the integration stage after M3 and before M4. Runtime roles are not implemented.
-- [ ] Implement any required pre-M3 runtime change only with a concrete failure
-  or agreed compatibility case and its acceptance check.
+- [x] Preserve transport, gateway and operator HTTP adapter regression coverage.
+- [x] Record backend replica/media/delegation boundaries and the integration stage
+  after M3 and before M4; require API-only persistence for replicas/workers.
 
-## M3 — Recovery and delegated execution foundations
+## M3 — Recovery and delegated execution foundations (generic fixtures delivered)
 
-- [ ] Persist desired state, administrator-granted roles/trust, capabilities,
+- [x] Persist desired state, administrator-granted roles/trust, capabilities,
   placement, versions, assignment generations and discovery; recover after CP restart.
   Keep high-frequency heartbeats in memory and app/task/media payloads outside etcd.
-- [ ] Distinguish trusted backend replicas, media processing, media serving and
+- [x] Distinguish trusted backend replicas, media processing, media serving and
   general task workers. Gateway frontend traffic targets eligible replicas only;
   task channels/grants are separate from gateway tunnels.
-- [ ] Reconcile roles independently; test two trusted replicas and at least one
+- [x] Reconcile roles independently; test two trusted replicas and at least one
   specialized execution node, membership/readiness, drain and stale assignments.
-- [ ] Versioned task/input/result schemas, app compatibility, eligible trust class,
+- [x] Versioned task/input/result schemas, app compatibility, eligible trust class,
   execution slots and worker-initiated task connections via a trusted dispatcher.
-- [ ] Bounded queues/concurrency/dependency budgets, deadlines, limited retry and
+- [x] Bounded queues/concurrency/dependency budgets, deadlines, limited retry and
   trusted fallback, overload responses and hysteresis; no recursive offload loops.
-- [ ] Trusted durable job-store interface, job/attempt IDs, leases, cancellation,
+- [x] Trusted durable job-store interface, job/attempt IDs, leases, cancellation,
   fencing, deduplicated completion and interrupted-write/publication semantics.
   Put durable job operations behind data-plane APIs; support atomic data mutation
   and job intent/outbox inside the data plane.
-- [ ] Trusted Data Access service/adapter and explicit secret-reference/placement
+- [x] Trusted Data Access service/adapter and explicit secret-reference/placement
   boundary; preserve single-owner storage with the generic file adapter. Define
   API-only persistence bindings for Java integration; replicas/workers never get
   DB credentials or direct connectivity.
-- [ ] Generic media fixture for quarantine, scoped processing input/output,
+- [x] Generic media fixture for quarantine, scoped processing input/output,
   candidate validation and publication; define dedicated transfer/range semantics
   separately from the buffered REST/task tunnel.
-- [ ] Artifact/version compatibility and verified delivery; drain/update/rollback
+- [x] Artifact/version compatibility and verified delivery; drain/update/rollback
   and restore role-specific replicas without exposing secrets to task workers.
-- [ ] Fault/load acceptance: replica/worker/CP loss, stale or duplicate results,
+- [x] Fault/load acceptance: replica/worker/CP loss, stale or duplicate results,
   all-helper loss, acknowledged-write preservation, bounded queues and latency.
+
+Delivery limits are explicit in [application operations](../applications.md):
+verified bundled artifact delivery, a single-owner journal adapter, worker-initiated
+trusted claims, separate bounded media HTTP ranges, and ordinary REST availability
+when helpers disappear. Arbitrary artifact registries, production DB adapters,
+large-media streaming, independent media origins and community execution are not
+part of this generic milestone. Recovery is bounded by owner/credential leases;
+transparent worker failover and service HA remain M4.
 
 ## Integration stage — Java backend, after M3 and before M4
 
@@ -118,6 +122,19 @@ changes are assigned to M3–M4 below; M2's example stays generic.
 
 ## M4 — External contributors and operations
 
+- [ ] Make `enois-data` a first-class CP-registered trusted node: data-specific
+  bootstrap approval/token, authenticated join, identity/session, heartbeat and
+  storage readiness, restart/rejoin, drain and revocation. M3 endpoint discovery
+  does not implement these steps. Data-node joins never add CP/etcd voters.
+- [ ] Model multiple data nodes per logical database group with explicit primary,
+  standby and read/API-serving roles; membership does not grant write authority.
+- [ ] Enforce one authoritative writer per writable database group through a
+  monotonic authority epoch checked at the storage/transaction boundary. Fence
+  stale owners before promotion; reject unsafe writes when no authority exists.
+- [ ] Test primary crash/partition, competing promotions, returning stale primaries,
+  standby recovery and acknowledged record/job/publication preservation. Keep
+  automatic promotion disabled for adapters without fencing/recovery support.
+
 - [ ] Enable external community execution per task kind/version and data
   classification after trust/sandbox/egress/result-validation tests; a joined
   worker cannot become a full replica. Neither replicas nor workers receive DB
@@ -132,8 +149,9 @@ changes are assigned to M3–M4 below; M2's example stays generic.
 - [ ] Restrict database networking/accounts to data-plane adapters and controlled
   data-plane migration jobs; deliver their credentials
   through a trusted secret provider, and enforce policy-freshness/revocation bounds.
-- [ ] Add concurrent-store support before Data Access replicas; test database
-  failover, acknowledged-write preservation, schema migration, backup and restore.
+- [ ] Add storage/replication support for the data-node authority model before
+  enabling managed multi-node data groups or automatic promotion. Read/API nodes route writes
+  to the sole authority; validate read freshness, migrations, backup and restore.
 - [ ] Extend the engine handler/forwarding boundary to carry authenticated caller
   identity and required request context before enforcing node policy.
 - [ ] Complete CP/gateway HA with shared worker-session ownership/fencing and

@@ -1,0 +1,2 @@
+package internal.data_access
+record DataDecision(Int status, Byte[] response, Bool changed) { }

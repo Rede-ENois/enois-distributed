@@ -3,4 +3,4 @@ package internal.control.registry
 // Immutable entry, replaced under the registry lock. nanoTime drives expiry;
 // Unix milliseconds are display-only and come exclusively from the server.
 record NodeSession(String nodeId, String instanceId, String address, String sessionId,
-    Long registered, Long lastSeen, Long lastSeenNanos, Bool agentHealthy, String detail) { }
+    Long registered, Long lastSeen, Long lastSeenNanos, Bool agentHealthy, String detail, Long generation, String digest) { }

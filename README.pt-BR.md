@@ -46,7 +46,7 @@ servir o mesmo backend por um gateway e um serviço de dados confiável.
 ## O que funciona hoje
 
 A base de comunicação (**M0**) e o marco de participação dos workers (**M1**)
-estão implementados, junto com o **M2**, o primeiro caminho completo de aplicação.
+estão implementados, junto com **M2** e **M3**: recuperação de réplicas confiáveis e tarefas delegadas limitadas.
 Já é possível iniciar um plano de controle, aprovar o ID de
 um worker, emitir seu token e acompanhar a entrada, os relatórios de saúde,
 a desconexão e a reconexão do agente. Também é possível criar um cluster de
@@ -67,7 +67,8 @@ operação e o modo explícito de diagnóstico em primeiro plano.
 | `enois-worker` | Executa o agente que se conecta ao CP, apresenta seu token, envia heartbeats e se reconecta após falhas de rede. |
 | `enoisctl` | Aprova nós, consulta a participação e cria, consulta ou remove atribuições de aplicações. |
 | `enois-gateway` | Expõe APIs HTTP e encaminha requisições por túneis iniciados pelos workers prontos. |
-| `enois-example-data` | Executa uma API confiável de acesso a dados com armazenamento persistente genérico de chave/valor para o M2. |
+| `enois-data` | Mantém APIs autenticadas de registros e tarefas, armazenamento durável e publicação validada de mídia. |
+| `enois-example-data` | Preserva o exemplo legado de chave/valor do M2. |
 
 Os workers iniciam a conexão; não precisam abrir uma porta para receber conexões.
 Um worker parado passa para `OFFLINE` após o prazo de heartbeat, que é de cinco
@@ -80,9 +81,9 @@ Esta é uma **implementação de desenvolvimento para redes confiáveis**. Clust
 gerenciados coordenam a entrada de CPs pelo etcd, enquanto o controle global das
 sessões e a troca automática de CP pelos workers ainda estão no plano. Os serviços
 usam transporte sem criptografia, e a inspeção de workers é aberta a essa rede.
-A implantação e o roteamento usam um CP e credenciais temporárias para os túneis.
-Recuperação durável, certificados dos nós e revogação imediata permanecem como
-próximos passos. Um worker `ONLINE`
+A implantação e o roteamento usam um controlador com lease e credenciais
+temporárias. O estado desejado sobrevive à reinicialização do CP; certificados,
+alta disponibilidade completa e revogação imediata permanecem como próximos passos. Um worker `ONLINE`
 indica contato com seu agente; isso não significa que um backend da aplicação
 esteja em execução.
 
@@ -90,7 +91,7 @@ esteja em execução.
 
 Para usar aplicações prontas com seu próprio Java, consulte o
 [guia de releases executáveis](docs/releases.md). Atualizações na `main` publicam
-arquivos versionados para Linux x86_64 com os cinco executáveis e seu próprio Java.
+arquivos versionados para Linux x86_64 com os seis executáveis e seu próprio Java.
 
 Você precisa de Linux, Bash, da distribuição oficial **Kof 0.7.0 para JVM**, de
 **Maven 3.9+** e de **JDK 21+** para compilar o código. As aplicações compiladas
@@ -177,44 +178,41 @@ Pare o worker, espere cerca de cinco segundos e consulte-o novamente para ver
 Preserve o arquivo de aprovação do CP, por padrão
 `var/enois-cp/workers.properties`, entre reinicializações do CP.
 
-## Acesse um backend por dois workers
+## Execute réplicas confiáveis e workers auxiliares
 
-Siga o [guia de aplicações](docs/applications.md) para iniciar o gateway e o serviço
-confiável de dados, cadastrar dois workers com execução de aplicações habilitada
-e atribuir o backend incluído:
+O [guia de aplicações](docs/applications.md) inicia `enois-gateway`, `enois-data`
+e um CP conectado ao etcd. Conceda os papéis separadamente do cadastro dos nós,
+depois implante duas réplicas usando um conjunto com capacidade reserva:
 
 ```sh
-./scripts/enoisctl deploy demo 1.0.0 worker-01,worker-02
+./scripts/enoisctl deploy demo 1.0.0 replica-a,replica-b,replica-c 2 data-01
 ./scripts/enoisctl deployments
-curl -i http://127.0.0.1:8080/apps/demo/version
-curl -i http://127.0.0.1:8080/apps/demo/records/greeting
+curl http://127.0.0.1:8080/apps/demo/version
 ```
 
-O guia apresenta a configuração, escritas de teste autorizadas e o adaptador para
-um backend HTTP próprio. Backend e banco são exemplos substituíveis: o M2 valida
-que os workers entram no CP e atendem requisições corretamente. Ambos acessam a
-mesma fonte persistente de dados. Arquivos e credenciais de armazenamento ficam
-no serviço confiável. O gateway não consulta o CP a cada requisição.
+Uma réplica perdida é substituída por uma reserva compatível. Papéis, descoberta
+e estado desejado sobrevivem à reinicialização do CP. Credenciais assinadas
+permitem atender sem consultar o CP a cada requisição, até o prazo limitado de
+expiração durante uma interrupção.
 
-O [desenho de execução do backend](docs/system/backend_execution.md) prepara um
-pequeno conjunto de réplicas REST confiáveis, que delega tarefas permitidas a nós
-especializados de mídia e processamento. Toda réplica que processa contexto privado
-da aplicação precisa ser confiável; workers da comunidade recebem tarefas limitadas
-e acesso específico aos dados. Réplicas e workers usam APIs de acesso a dados.
-A [proposta do plano de dados](docs/system/data_plane.md) mantém conexões,
-credenciais e transações do banco exclusivamente nos serviços de dados confiáveis;
-a persistência Java deve usar essas APIs antes da integração.
+Workers auxiliares confiáveis buscam tarefas versionadas de texto/mídia diretamente
+no serviço de dados. Alteração do registro e intenção de tarefa são confirmadas
+juntas; leases de tentativa, validação e deduplicação protegem a publicação.
+O serviço também oferece uma rota HTTP autenticada com intervalos de bytes para
+mídia. Réplicas e workers não recebem credenciais nem acesso direto ao banco.
 
-A sequência será validar o M2, implementar no M3 as bases genéricas de papéis,
-recuperação e delegação, integrar o backend Java e o frontend em réplicas confiáveis
-e concluir os controles do M4 antes da execução externa pela comunidade.
-Esses papéis e a integração real estão planejados; os exemplos atuais ainda não
-os implementam.
+Os exemplos são genéricos. O próximo passo é integrar o backend Java e o frontend
+reais, adaptando a persistência às APIs do plano de dados. Execução externa pela
+comunidade depende dos controles de identidade, isolamento e autorização do M4.
+Gateway e adaptador de dados ainda têm um único proprietário; o ambiente continua
+voltado ao desenvolvimento em infraestrutura confiável.
 
-As atribuições ficam na memória de um CP. Reenvie as implantações após reiniciar
-o CP; túneis existentes continuam atendendo durante uma interrupção até a expiração
-de suas credenciais. Reconciliação durável e serviços de dados de produção ficam
-para os próximos marcos.
+O serviço de dados faz parte do plano de dados confiável e executa em um nó
+próprio, `enois-data`. O M4 incluirá registro autenticado desses nós no CP e vários
+nós de dados com uma única autoridade de escrita por grupo de banco de dados.
+No M3, o CP registra o endpoint aprovado; o processo de dados ainda não faz sua
+própria entrada nem envia heartbeats ao CP. Veja o
+[modelo dos nós de dados](docs/system/data_plane.md#dedicated-data-nodes-and-database-authority-m4).
 
 ## Os próximos passos
 
@@ -223,9 +221,9 @@ para os próximos marcos.
 | M0 — Base de comunicação | Cliente, servidor, balanceamento gRPC e conexão com o etcd. | Implementado |
 | M1 — Workers podem participar | Aprovação administrativa, registro com token, relatórios de saúde e reconexões. | Implementado |
 | M2 — Aplicação de ponta a ponta | Dois workers atendem um backend genérico versionado por um gateway e uma API de dados persistente compartilhada. | Implementado |
-| M3 — Recuperação e execução delegada | Papéis e alocação persistentes, recuperação de réplicas e delegação limitada de mídia/tarefas. | Planejado |
+| M3 — Recuperação e execução delegada | Papéis e alocação persistentes, recuperação de réplicas e delegação limitada de mídia/tarefas. | Implementado com exemplos genéricos |
 | Integração Java — entre M3 e M4 | Validar o frontend real, réplicas Java confiáveis, posts/mídia e uma operação delegada. | Planejado |
-| M4 — Colaboradores externos autorizados | Identidade dos nós, autorização, revogação, isolamento, alta disponibilidade e visibilidade operacional. | Planejado |
+| M4 — Colaboradores externos autorizados | Identidade, grupos de nós de dados registrados com uma autoridade de banco protegida contra escritores antigos, autorização, isolamento, alta disponibilidade e operação. | Planejado |
 
 A criação de clusters de CP/etcd já está disponível como base para os marcos de
 recuperação e alta disponibilidade. Isso ainda não entrega a troca automática de
@@ -238,7 +236,7 @@ para entregá-los.
 ## Trabalhando no projeto
 
 Os pontos de entrada dos executáveis ficam em `apps/enois-cp`, `apps/enois-worker`,
-`apps/enoisctl`, `apps/enois-gateway` e `apps/enois-example-data`.
+`apps/enoisctl`, `apps/enois-gateway`, `apps/enois-data` e `apps/enois-example-data`.
 O código Kof compartilhado fica em `src`: o módulo gRPC em
 `engine/grpc`, o gerenciamento dos nós em `internal/control/registry` e o agente em
 `internal/worker`. A validação de IDs e textos compartilhada pelo CP e pelo worker
@@ -260,9 +258,10 @@ Execute a suíte completa com:
 
 Ela cobre interoperabilidade gRPC e TLS, aprovação e rejeição de credenciais,
 expiração de sessões, partições de rede, reconexões, reinicialização do CP e
-consultas ao etcd. A aceitação do M2 também executa processos separados com
-dois workers, persistência compartilhada, falhas do CP e um backend genérico.
-Python 3 é necessário. Para testes adicionais usando um etcd real, instale etcd
+consultas ao etcd. A aceitação do M3 usa etcd real, duas réplicas ativas e uma
+reserva, um worker auxiliar, tarefas/mídia duráveis, recuperação e sobrecarga.
+Python 3 é necessário. Defina `ETCD_BIN` ou permita que o teste baixe e verifique
+a versão fixada do etcd em `target/`. Para testes adicionais usando um etcd real, instale etcd
 v3.6, compile e execute:
 
 ```sh

@@ -11,15 +11,21 @@ service Applications {
   rpc Report(ReadinessReport) returns (Assignment);
 }
 message AdminRequest { string admin_token = 1; }
-message DeployRequest { string admin_token = 1; string app_id = 2; string version = 3; repeated string workers = 4; }
+message DeployRequest { string admin_token = 1; string app_id = 2; string version = 3; repeated string workers = 4; int32 replicas = 5; string data_service = 6; string artifact_sha256 = 7; }
 message UndeployRequest { string admin_token = 1; string app_id = 2; }
-message Deployment { string app_id = 1; string version = 2; string revision = 3; repeated Replica replicas = 4; }
+message Deployment { string app_id = 1; string version = 2; string revision = 3; repeated Replica replicas = 4;
+  repeated string candidates = 5; int32 desired_replicas = 6; string data_service = 7;
+  int64 generation = 8; string artifact_sha256 = 9;
+  string previous_version = 10; string previous_artifact_sha256 = 11;
+}
 message Replica { string node_id = 1; bool ready = 2; string detail = 3; int64 reported_unix_ms = 4; }
 message Deployments { repeated Deployment deployments = 1; }
 message AssignmentRequest { string node_id = 1; string session_id = 2; }
 message Assignment {
   string app_id = 1; string version = 2; string revision = 3;
   string gateway_endpoint = 4; string tunnel_token = 5;
+  string data_endpoint = 6; string data_token = 7; string task_token = 8;
+  bytes grant = 9; int64 generation = 10; string artifact_sha256 = 11;
 }
 message ReadinessReport {
   string node_id = 1; string session_id = 2; string revision = 3;
@@ -30,6 +36,9 @@ message TunnelLease {
   string app_id = 1; string version = 2; string revision = 3;
   string node_id = 4; string session_id = 5;
   int64 issued_unix_ms = 6; int64 expires_unix_ms = 7;
+  string audience = 8; string role = 9; bool trusted = 10;
+  int64 controller_epoch = 11; int64 grant_generation = 12;
+  int64 deployment_generation = 13; int64 session_generation = 14;
 }
 message Header { string name = 1; string value = 2; }
 message HttpRequest { string method = 1; string path = 2; repeated Header headers = 3; bytes body = 4; }

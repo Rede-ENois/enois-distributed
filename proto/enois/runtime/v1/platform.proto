@@ -1,0 +1,71 @@
+syntax = "proto3";
+package enois.runtime.v1;
+option java_package = "runtime.protocol";
+option java_multiple_files = true;
+import "enois/control/v1/applications.proto";
+
+service Platform {
+  rpc Grant(GrantRequest) returns (PlatformState);
+  rpc Drain(DrainRequest) returns (PlatformState);
+  rpc RegisterDataService(DataServiceRequest) returns (PlatformState);
+  rpc Inspect(PlatformRequest) returns (PlatformState);
+  rpc Rollback(RollbackRequest) returns (enois.application.v1.Deployment);
+}
+enum NodeRole { ROLE_UNSPECIFIED = 0; BACKEND_REPLICA = 1; GENERAL_WORKER = 2; MEDIA_PROCESSOR = 3; MEDIA_ORIGIN = 4; DATA_SERVICE = 5; }
+message NodeGrant {
+  string node_id = 1; repeated NodeRole roles = 2; bool trusted = 3;
+  repeated string capabilities = 4; int32 slots = 5; string app_id = 6;
+  repeated string versions = 7; bool draining = 8; int64 generation = 9;
+}
+message GrantRequest { string admin_token = 1; NodeGrant grant = 2; }
+message DrainRequest { string admin_token = 1; string node_id = 2; bool draining = 3; }
+message DataService {
+  string node_id = 1; string endpoint = 2; string version = 3; string credential_ref = 4; int64 generation = 5;
+}
+message DataServiceRequest { string admin_token = 1; DataService service = 2; }
+message PlatformRequest { string admin_token = 1; }
+message RollbackRequest { string admin_token = 1; string app_id = 2; }
+message PlatformState {
+  int32 schema_version = 1; repeated NodeGrant grants = 2;
+  repeated enois.application.v1.Deployment deployments = 3;
+  repeated DataService data_services = 4;
+  string controller_id = 5; string controller_node = 6; string controller_endpoint = 7;
+  int64 controller_epoch = 8; int64 controller_expires_unix_ms = 9;
+}
+message AccessLease {
+  string audience = 1; string node_id = 2; string session_id = 3;
+  string app_id = 4; repeated NodeRole roles = 5; repeated string capabilities = 6;
+  int32 slots = 7; bool trusted = 8; bool draining = 9;
+  int64 controller_epoch = 10; int64 grant_generation = 11; int64 session_generation = 12;
+  int64 issued_unix_ms = 13; int64 expires_unix_ms = 14;
+}
+message StoredDocument { int64 revision = 1; bytes value = 2; bytes sha256 = 3; }
+
+// Authoritative records/jobs/media live only in the trusted data-plane store.
+enum JobStatus { JOB_UNSPECIFIED = 0; QUEUED = 1; RUNNING = 2; SUCCEEDED = 3; FAILED = 4; CANCELLED = 5; }
+message DataRecord { string key = 1; bytes value = 2; int64 version = 3; }
+message Job {
+  string id = 1; string kind = 2; string input_key = 3; int64 input_version = 4;
+  bytes input = 5; string request_hash = 6; JobStatus status = 7;
+  int32 attempts = 8; string attempt_id = 9; string node_id = 10; string session_id = 11;
+  int64 lease_expires_unix_ms = 12; int64 deadline_unix_ms = 13;
+  bytes result = 14; string result_hash = 15; string detail = 16;
+  int64 created_unix_ms = 17; int64 completed_unix_ms = 18; string app_id = 19;
+}
+message MediaObject {
+  string key = 1; bytes value = 2; string content_type = 3; bool published = 4;
+  string job_id = 5; int64 input_version = 6; string sha256 = 7; string app_id = 8;
+}
+message WorkerFence {
+  string node_id = 1; int64 controller_epoch = 2; int64 grant_generation = 3;
+  int64 session_generation = 4; string session_id = 5;
+}
+message DataState {
+  int32 schema_version = 1; repeated DataRecord records = 2; repeated Job jobs = 3;
+  repeated MediaObject objects = 4; repeated WorkerFence fences = 5; int64 record_sequence = 6;
+}
+message TaskClaim { int32 free_slots = 1; }
+message TaskAttempt { Job job = 1; }
+message TaskResult { string job_id = 1; string attempt_id = 2; bytes output = 3; }
+message TaskRenew { string job_id = 1; string attempt_id = 2; }
+message JobList { repeated Job jobs = 1; }

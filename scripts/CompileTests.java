@@ -15,7 +15,7 @@ class CompileTests {
         var result = compiler.compileForTestsSources(
                 List.of(Path.of("tests/GrpcClientTest.kf"), Path.of("tests/GrpcServerTest.kf"),
                         Path.of("tests/GrpcLoadBalancerTest.kf"), Path.of("tests/BoxTest.kf"),
-                        Path.of("tests/WorkerTest.kf"), Path.of("tests/ClusterTest.kf"), Path.of("tests/ApplicationTest.kf"), Path.of("tests/GatewayTest.kf")),
+                        Path.of("tests/WorkerTest.kf"), Path.of("tests/ClusterTest.kf"), Path.of("tests/ApplicationTest.kf"), Path.of("tests/GatewayTest.kf"), Path.of("tests/DataPlaneTest.kf")),
                 Path.of("target/kof-tests"), Target.JVM, Path.of("tests").toAbsolutePath());
         for (var diagnostic : result.diagnostics().getDiagnostics()) System.err.println(diagnostic.format());
         if (!result.success()) System.exit(1);

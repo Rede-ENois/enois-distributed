@@ -20,11 +20,12 @@ cd enois-distributed-v0.1.0-linux-x86_64
 ./bin/enois-worker --version
 ./bin/enoisctl --version
 ./bin/enois-gateway --version
+./bin/enois-data --version
 ./bin/enois-example-data --version
 ```
 
-The archive contains five launchers (`enois-cp`, `enois-worker`, `enoisctl`,
-`enois-gateway`, `enois-example-data`), compiled application/dependency jars,
+The archive contains six launchers (`enois-cp`, `enois-worker`, `enoisctl`,
+`enois-gateway`, `enois-data`, `enois-example-data`), compiled application/dependency jars,
 Kof's runtime library, and its own Java runtime. It runs on Linux x86_64 with
 glibc, Bash, and standard core utilities; Java, Maven, Kof, and the repository
 are not required on the target machine. The current release runner is Ubuntu
@@ -44,7 +45,7 @@ For setup, token approval, and additional CP nodes, follow the
 [cluster guide](clusters.md), using `bin/enois-cp` and `bin/enoisctl` in place of
 the source checkout's `scripts/` launchers. The [worker guide](workers.md)
 similarly maps to `bin/enois-worker`. The [application guide](applications.md)
-uses `bin/enois-gateway` and `bin/enois-example-data` for M2. Managed setup still needs GNU tar and HTTPS
+uses `bin/enois-gateway` and `bin/enois-data` for M3. Managed setup still needs GNU tar and HTTPS
 access for its verified etcd download, or an explicit preinstalled `ETCD_BIN`.
 
 Launchers preserve the caller's working directory. Relative state paths are
@@ -70,7 +71,7 @@ ENOIS_VERSION=0.1.0 ./scripts/build.sh
 its checksum. Packaging never compiles or downloads anything. `test-release.sh`
 extracts the archive elsewhere and exercises enrollment and worker heartbeats
 with build tools and system Java absent from `PATH`. The release workflow also
-runs the M2 process acceptance against the extracted runtime, including the
+runs the M3 process acceptance against the extracted runtime, including the
 bundled HTTP module. Python 3, OpenSSL, and systemd tools are test dependencies.
 
 Without `ENOIS_VERSION`, local builds use `VERSION` plus `-dev`. Build-only
@@ -108,4 +109,4 @@ does not consume a version. Tags do not trigger this workflow, and the workflow
 does not push version-bump commits to `main`.
 
 The archive's `VERSION` and `COMMIT` files identify its version and source commit.
-Run `--version` on any of the five executables to inspect the installed version.
+Run `--version` on any of the six executables to inspect the installed version.

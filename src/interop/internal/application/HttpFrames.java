@@ -83,7 +83,9 @@ public final class HttpFrames {
             || !(uri.getRawPath().isEmpty() || uri.getRawPath().equals("/"))) throw new IllegalArgumentException("APP001: backend/data endpoint must be http(s)://host:port");
         return URI.create(value.endsWith("/") ? value.substring(0, value.length()-1) : value);
     }
-    public static HttpResponse forward(HttpClient client, URI base, HttpRequest request, long deadline) {
+    public static HttpResponse forward(HttpClient client, URI base, HttpRequest request, long deadline) { return forward(client,base,request,deadline,REQUEST_HEADERS); }
+    public static HttpResponse dataForward(HttpClient client, URI base, HttpRequest request, long deadline) { return forward(client,base,request,deadline,Set.of("authorization","content-type","accept","if-match","x-enois-user-authorization","range")); }
+    private static HttpResponse forward(HttpClient client, URI base, HttpRequest request, long deadline, Set<String> allowed) {
         try {
             String path = request.getPath();
             if (!path.startsWith("/") || path.startsWith("//") || path.contains("#") || request.getBody().size() > MAX_BODY) return response(400, "invalid forwarded request\n");
@@ -93,7 +95,7 @@ public final class HttpFrames {
             var builder = java.net.http.HttpRequest.newBuilder(URI.create(base.toString() + path))
                 .timeout(Duration.ofMillis(Math.min(5000, remaining)))
                 .method(request.getMethod(), java.net.http.HttpRequest.BodyPublishers.ofByteArray(request.getBody().toByteArray()));
-            for (var h : request.getHeadersList()) if (REQUEST_HEADERS.contains(h.getName().toLowerCase(java.util.Locale.ROOT))) builder.header(h.getName(), h.getValue());
+            for (var h : request.getHeadersList()) if (allowed.contains(h.getName().toLowerCase(java.util.Locale.ROOT))) builder.header(h.getName(), h.getValue());
             var pending = client.sendAsync(builder.build(), info -> new LimitedBody());
             java.net.http.HttpResponse<byte[]> result;
             try { result = pending.get(Math.min(5000, remaining), TimeUnit.MILLISECONDS); }

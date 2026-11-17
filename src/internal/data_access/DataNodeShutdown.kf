@@ -1,0 +1,8 @@
+package internal.data_access
+import internal.data_access.DataNode
+import java.lang.Runnable
+class DataNodeShutdown implements Runnable {
+    private DataNode node
+    public constructor(DataNode node) { this.node = node }
+    public void run() { this.node.close() }
+}

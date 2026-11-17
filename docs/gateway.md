@@ -6,10 +6,10 @@ runtime forwards it to the local backend, then returns the HTTP response over
 the tunnel. The gateway does not implement the backend's REST endpoints and does
 not query the application database or Data Access API itself.
 
-M2 runs generic backends on trusted workers. The future role-aware backend
-replica pool and specialized task workers are described in
-[backend execution](system/backend_execution.md). M2 has no distinct replica role
-or general task-delegation protocol yet.
+M3 routes only explicitly trusted `backend-replica` profiles. Specialized helpers
+use separate data-plane task APIs and cannot become frontend backends through a
+task grant. See [application operations](applications.md) and
+[backend execution](system/backend_execution.md).
 
 ## One request, end to end
 
@@ -40,8 +40,8 @@ No inbound worker listener or network route to its loopback backend is needed.
 
 The current worker adapter forwards one backend request at a time in its tunnel
 loop. The gateway's eight-pending-request limit includes queued work; it is not
-a claim of eight parallel backend calls. M3's execution-slot/replica capacity
-contract must account for actual adapter concurrency before increasing throughput.
+a claim of eight parallel backend calls. Task execution slots are separate from this REST adapter; increasing them does
+not increase its per-replica request concurrency.
 
 The CP previously admitted the worker and issued its app/session-scoped tunnel
 lease. It is not called during the HTTP exchange. The worker's heartbeat and
@@ -111,12 +111,15 @@ node has since been replaced.
 
 A session is eligible only for the signed app/version assignment, while ready,
 recently polled, unexpired and below its pending limit. Round-robin fairness is
-per application; traffic to another application cannot skew its replica order. M2's readiness is a trusted
+per application; traffic to another application cannot skew its replica order. Readiness is a trusted
 worker self-report after local backend health/version checks, not proof of
 contributor honesty. The gateway replaces an older session/revision on observing
 a newer valid signed lease and wakes pending old-session requests with an error.
-Fences remain until formerly issued credentials expire. This remains bounded
-M2 lease authorization, not globally coordinated M3/M4 ownership or revocation.
+Fences remain until formerly issued credentials expire. M3 compares controller
+epoch, grant/deployment/session generations and issuance time; audience and trusted
+backend role are mandatory. Tokens expire no later than the CP controller lease.
+This bounds stale authority without a synchronous CP lookup; immediate global
+revocation and gateway HA remain M4 work.
 
 One ready poll owns each session's poll slot. An unready exchange can withdraw
 while that poll waits. Completions match only a dispatched, still-pending request

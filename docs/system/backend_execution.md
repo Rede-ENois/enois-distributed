@@ -1,8 +1,9 @@
 # Backend replicas, media nodes and delegated work
 
-Status: architecture and acceptance plan for M3 and the Java-backend integration
-stage **after M3 and before M4**. These roles and task protocols are not implemented
-by M2. The existing Java backend has not yet been inspected or integrated.
+Status: M3 implements the trusted generic role, recovery, job and media fixtures
+specified in [application operations](../applications.md). This document also
+retains the broader Java-backend acceptance plan **after M3 and before M4**.
+The existing Java backend has not yet been inspected or integrated.
 
 The intended application is a Java REST backend for a social-network-style
 frontend, with database access, text posts and media. A small operator-controlled
@@ -26,6 +27,13 @@ when validating failure tolerance, then size the pool from measured load.
 | General execution worker | Execute an approved task kind/version with bounded input, resources and runtime | Eligible trust class per task; no full application/DB authority |
 | CP | Grant roles, reconcile desired placement, publish eligible services and execution policy | Administrative/control traffic; application requests and job payloads do not pass through CP handlers |
 
+The Data Access service runs on dedicated trusted data nodes within the data
+plane. M4 adds their authenticated CP admission and membership, with multiple
+nodes per database group and one storage-fenced authoritative writer. Backend
+replicas and task workers do not become data nodes through enrollment. M3's
+service endpoint record is discovery, not a running data-node join; see the
+[data-node model](data_plane.md#dedicated-data-nodes-and-database-authority-m4).
+
 Processing media and serving media are separate capabilities, even if a trusted
 development node initially runs both. Enrollment grants the allowed roles and
 capabilities; a node's self-reported CPU or health cannot grant trust or promote
@@ -34,11 +42,12 @@ placement and isolation; role names do not create operating-system isolation.
 
 M2 calls the agent `enois-worker` and a protobuf deployment entry `Replica`.
 Those are current transport/runtime names, not the trust classification above.
-M3 must add explicit role/capability/placement policy before gateway eligibility
-can distinguish a backend replica from a task worker. Do not rename existing
-executables or turn proposed role names into runnable commands without delivery.
+M3 adds explicit role/capability/placement policy: only trusted backend-replica
+profiles reach the gateway; helper profiles use separate task APIs. The executable
+remains `enois-worker` for both agent roles. `enois-data` owns the generic trusted
+data/media path; an independent media-origin process remains future work.
 
-During M3 migration, explicitly grant the generic demonstration nodes their
+For M3 deployment, explicitly grant the generic demonstration nodes their
 trusted-replica role in test/deployment fixtures. Preserve M2's functional path,
 without inferring trust from `WORKER_APP_MODE=http`, an old assignment, or a
 missing role field. Specify legacy protocol compatibility and reject unsupported

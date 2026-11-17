@@ -4,142 +4,361 @@ import internal.application.AppCodec
 import internal.application.LeaseSigner
 import internal.control
 import internal.control.registry.NodeRegistry
+import internal.control.coordinator.EtcdKV
+import internal.runtime.EtcdStateStore
+import internal.runtime.PlatformCodec
+import internal.runtime.PlatformEditor
+import internal.runtime.DeploymentEditor
+import internal.runtime.Artifacts
+import internal.runtime.NodeReport
+import internal.state.StateStore
 import internal.security.Tokens
+import runtime.protocol.PlatformState
+import runtime.protocol.NodeGrant
+import application.protocol.Deployment
 import engine.grpc.GrpcResponse
 import box.Environment
 import box.Endpoint
+import java.lang.System
+import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
 
-// M2 desired state is local to this CP. M3 adds durable reconciliation.
+// Durable CAS metadata in etcd. High-frequency sessions and reports remain local.
 class DeploymentController {
     private NodeRegistry registry
+    private StateStore store
     private String adminToken
     private String gateway
     private LeaseSigner signer
+    private LeaseSigner dataSigner
+    private String instance
+    private String node
+    private String endpoint
     private Long ttl
-    private Map<String, Byte[]> deployments
+    private Long ownerMs
+    private Long graceMs
+    private Long began
+    private Map<String, NodeReport> reports
+    private Map<String, Long> cooldown
     private ReentrantLock lock
 
-    public constructor(NodeRegistry registry, String adminToken, String gateway, String keyFile, Long ttl) {
+    public constructor(NodeRegistry registry, String adminToken, String gateway, String keyFile, String dataKey,
+                       Long ttl, StateStore store, String node, String endpoint) {
         this.registry = registry
         this.adminToken = adminToken
         this.gateway = gateway
+        this.store = store
+        this.node = node
+        this.endpoint = endpoint
+        this.instance = UUID.randomUUID().toString()
         this.ttl = ttl
-        if (ttl < 10000L || ttl > 300000L) { throw "APP001: tunnel TTL must be 10000–300000 ms" }
-        if (this.gateway.length > 0) {
-            var endpoint = new Endpoint(this.gateway)
+        this.ownerMs = Environment.number("CP_CONTROLLER_LEASE_MS", 10000, 3000, 60000) as Long
+        this.graceMs = Environment.number("CP_READINESS_GRACE_MS", 5000, 500, 60000) as Long
+        this.began = System.nanoTime()
+        if (ttl < 10000L || ttl > 300000L) { throw "PLATFORM_INPUT: tunnel TTL must be 10000–300000 ms" }
+        if (gateway.length > 0) {
+            var parsed = new Endpoint(gateway)
             this.signer = new LeaseSigner(keyFile)
+            this.dataSigner = new LeaseSigner(dataKey)
         }
-        this.deployments = mapOf<String, Byte[]>()
+        this.reports = mapOf<String, NodeReport>()
+        this.cooldown = mapOf<String, Long>()
         this.lock = new ReentrantLock()
     }
+    public GrpcResponse deploy(Byte[] bytes) { return this.dispatch("deploy", bytes) }
+    public GrpcResponse list(Byte[] bytes) { return this.dispatch("list", bytes) }
+    public GrpcResponse undeploy(Byte[] bytes) { return this.dispatch("undeploy", bytes) }
+    public GrpcResponse assignment(Byte[] bytes) { return this.dispatch("assignment", bytes) }
+    public GrpcResponse report(Byte[] bytes) { return this.dispatch("report", bytes) }
+    public GrpcResponse grant(Byte[] bytes) { return this.dispatch("grant", bytes) }
+    public GrpcResponse drain(Byte[] bytes) { return this.dispatch("drain", bytes) }
+    public GrpcResponse service(Byte[] bytes) { return this.dispatch("service", bytes) }
+    public GrpcResponse inspect(Byte[] bytes) { return this.dispatch("inspect", bytes) }
+    public GrpcResponse rollback(Byte[] bytes) { return this.dispatch("rollback", bytes) }
 
-    public GrpcResponse deploy(Byte[] bytes) {
-        try {
-            var request = AppCodec.deploy(bytes)
-            if (!Tokens.matches(this.adminToken, request.getAdminToken())) { return GrpcResponse(16, "administrator credential required", new Byte[0]) }
-            if (this.gateway.length == 0) { return GrpcResponse(9, "configure CP_GATEWAY_ENDPOINT and CP_GATEWAY_KEY_FILE before deploying", new Byte[0]) }
-            AppCodec.validate(request.getAppId(), request.getVersion())
-            if (request.getWorkersCount() < 1 || request.getWorkersCount() > 32) { return GrpcResponse(3, "deploy to 1–32 distinct registered workers", new Byte[0]) }
-            var seenNodes = setOf<String>()
-            for (var i = 0; i < request.getWorkersCount(); i++) {
-                var node = request.getWorkers(i)
-                validateNodeId(node)
-                if (seenNodes.contains(node)) { return GrpcResponse(3, "duplicate worker in deployment", new Byte[0]) }
-                seenNodes.add(node)
-                if (!this.registry.onlineNode(node)) { return GrpcResponse(9, "worker " + node + " must join this CP before deployment", new Byte[0]) }
-            }
-            this.lock.lock()
-            try {
-                for (var current in this.deployments.values()) {
-                    if (AppCodec.deployment(current).getAppId() != request.getAppId()) {
-                        for (var i = 0; i < request.getWorkersCount(); i++) {
-                            var node = request.getWorkers(i)
-                            if (AppCodec.targets(current, node)) { return GrpcResponse(9, "M2 supports one application per worker; undeploy its existing application first", new Byte[0]) }
-                        }
-                    }
-                }
-                var previous = this.deployments.get(request.getAppId())
-                if (previous != null) {
-                    if (AppCodec.same(previous as Byte[], request)) { return GrpcResponse(0, "", previous as Byte[]) }
-                }
-                var created = AppCodec.create(request)
-                this.deployments.put(request.getAppId(), created)
-                return GrpcResponse(0, "", created)
-            } finally { this.lock.unlock() }
-        } catch (String error) { return GrpcResponse(3, "invalid deployment: use a lowercase app ID, a version, and registered worker IDs", new Byte[0]) }
-    }
-
-    public GrpcResponse list(Byte[] bytes) {
-        try {
-            if (!Tokens.matches(this.adminToken, AppCodec.admin(bytes).getAdminToken())) { return GrpcResponse(16, "administrator credential required", new Byte[0]) }
-        } catch (String error) { return GrpcResponse(3, "invalid list request", new Byte[0]) }
+    private GrpcResponse dispatch(String method, Byte[] bytes) {
         this.lock.lock()
-        try { return this.snapshot() } finally { this.lock.unlock() }
+        try {
+            if (method == "assignment" || method == "report") {
+                var request = AppCodec.worker(bytes)
+                // Report uses the same first two protobuf fields as AssignmentRequest.
+                var authorized = this.registry.authorize(request.getNodeId(), request.getSessionId())
+                if (!authorized.ok()) { return authorized }
+                if (this.gateway.length == 0) { throw "PLATFORM_PRECONDITION: configure gateway and data signing keys" }
+                var state = this.reconcile()
+                this.requireOwner(state)
+                if (method == "report") {
+                    var report = AppCodec.report(bytes)
+                    validateNodeText(report.getDetail(), 256)
+                    var d = this.assigned(state, request.getNodeId())
+                    if (d.getRevision() != report.getRevision()) { throw "PLATFORM_CONFLICT: assignment replaced" }
+                    var previous = this.reports.get(request.getNodeId())
+                    var since = System.nanoTime()
+                    if (previous != null) {
+                        if (previous.session == request.getSessionId() && previous.revision == report.getRevision() && !previous.ready) { since = previous.unreadySince }
+                    }
+                    this.reports.put(request.getNodeId(), NodeReport(request.getSessionId(), report.getRevision(), report.getReady(), report.getDetail(), System.currentTimeMillis(), since))
+                }
+                return GrpcResponse(0, "", this.forWorker(state, request.getNodeId(), request.getSessionId()))
+            }
+            var admin = ""
+            if (method == "deploy") { admin = AppCodec.deploy(bytes).getAdminToken() }
+            else if (method == "undeploy") { admin = AppCodec.undeploy(bytes).getAdminToken() }
+            else if (method == "grant") { admin = PlatformCodec.grantRequest(bytes).getAdminToken() }
+            else if (method == "drain") { admin = PlatformCodec.drainRequest(bytes).getAdminToken() }
+            else if (method == "service") { admin = PlatformCodec.serviceRequest(bytes).getAdminToken() }
+            else if (method == "rollback") { admin = PlatformCodec.rollbackRequest(bytes).getAdminToken() }
+            else { admin = PlatformCodec.admin(bytes) }
+            if (!Tokens.matches(this.adminToken, admin)) { return GrpcResponse(16, "administrator credential required", new Byte[0]) }
+            if (method == "list" || method == "inspect") {
+                var state = this.reconcile()
+                if (method == "inspect") { return GrpcResponse(0, "", state.toByteArray()) }
+                var result = AppCodec.listing()
+                for (var i = 0; i < state.getDeploymentsCount(); i++) { result.add(this.reported(state.getDeployments(i)).toByteArray()) }
+                return GrpcResponse(0, "", result.bytes())
+            }
+            return this.mutate(method, bytes)
+        } catch (String error) {
+            if (error.startsWith("PLATFORM_PRECONDITION:")) { return GrpcResponse(9, error, new Byte[0]) }
+            if (error.startsWith("PLATFORM_DENIED:")) { return GrpcResponse(7, error, new Byte[0]) }
+            if (error.startsWith("PLATFORM_CONFLICT:")) { return GrpcResponse(10, error, new Byte[0]) }
+            if (error.startsWith("CLUSTER_IO:")) { return GrpcResponse(14, "control state store unavailable", new Byte[0]) }
+            if (error.startsWith("PLATFORM_STATE:")) { return GrpcResponse(13, "control state is incompatible or corrupt", new Byte[0]) }
+            return GrpcResponse(3, "invalid platform request: " + error, new Byte[0])
+        } finally { this.lock.unlock() }
     }
 
-    public GrpcResponse undeploy(Byte[] bytes) {
-        try {
-            var request = AppCodec.undeploy(bytes)
-            if (!Tokens.matches(this.adminToken, request.getAdminToken())) { return GrpcResponse(16, "administrator credential required", new Byte[0]) }
-            AppCodec.validate(request.getAppId(), "1")
-            this.lock.lock()
-            try {
-                this.deployments.remove(request.getAppId())
-                return this.snapshot()
-            } finally { this.lock.unlock() }
-        } catch (String error) { return GrpcResponse(3, "invalid undeploy request", new Byte[0]) }
-    }
-
-    public GrpcResponse assignment(Byte[] bytes) {
-        try {
-            var request = AppCodec.worker(bytes)
-            var authorized = this.registry.authorize(request.getNodeId(), request.getSessionId())
-            if (!authorized.ok()) { return authorized }
-            this.lock.lock()
-            try { return this.forWorker(request.getNodeId(), request.getSessionId()) } finally { this.lock.unlock() }
-        } catch (String error) { return GrpcResponse(3, "invalid assignment request", new Byte[0]) }
-    }
-
-    public GrpcResponse report(Byte[] bytes) {
-        try {
-            var request = AppCodec.report(bytes)
-            var authorized = this.registry.authorize(request.getNodeId(), request.getSessionId())
-            if (!authorized.ok()) { return authorized }
-            validateNodeText(request.getDetail(), 256)
-            this.lock.lock()
-            try {
-                for (var key in this.deployments.keys()) {
-                    var current = this.deployments.get(key)
-                    if (current != null) {
-                        if (AppCodec.targets(current as Byte[], request.getNodeId()) && AppCodec.deployment(current as Byte[]).getRevision() == request.getRevision()) {
-                            this.deployments.put(key, AppCodec.ready(current as Byte[], request))
-                            return this.forWorker(request.getNodeId(), request.getSessionId())
-                        }
+    private GrpcResponse mutate(String method, Byte[] bytes) {
+        if (this.gateway.length == 0) { throw "PLATFORM_PRECONDITION: configure CP_GATEWAY_ENDPOINT and signing keys" }
+        this.reconcile()
+        for (var retry = 0; retry < 32; retry++) {
+            var read = this.store.read()
+            var state = PlatformCodec.state(read.value())
+            var edit = new PlatformEditor(state)
+            var response = new Byte[0]
+            if (method == "grant") {
+                var g = PlatformCodec.grantRequest(bytes).getGrant()
+                this.validateGrant(g)
+                var old = PlatformCodec.grant(state, g.getNodeId())
+                if (old.getNodeId().length == 0 && state.getGrantsCount() >= 128) { throw "PLATFORM_PRECONDITION: node grant capacity reached" }
+                edit.grant(PlatformCodec.granted(g, old.getGeneration() + 1L))
+            } else if (method == "drain") {
+                var r = PlatformCodec.drainRequest(bytes)
+                var g = PlatformCodec.grant(state, r.getNodeId())
+                if (g.getNodeId().length == 0) { throw "PLATFORM_PRECONDITION: grant the node first" }
+                edit.grant(PlatformCodec.drained(g, r.getDraining()))
+            } else if (method == "service") {
+                var d = PlatformCodec.serviceRequest(bytes).getService()
+                validateNodeId(d.getNodeId())
+                AppCodec.validate("service", d.getVersion())
+                var endpoint = new Endpoint(d.getEndpoint())
+                var g = PlatformCodec.grant(state, d.getNodeId())
+                if (!g.getTrusted() || !PlatformCodec.role(g, "data-service")) { throw "PLATFORM_DENIED: explicit trusted data-service grant required" }
+                var prior = PlatformCodec.service(state, d.getNodeId())
+                if (prior.getNodeId().length == 0 && state.getDataServicesCount() >= 16) { throw "PLATFORM_PRECONDITION: data-service capacity reached" }
+                edit.service(PlatformCodec.registered(d, prior.getGeneration() + 1L))
+            } else if (method == "undeploy") {
+                this.requireOwner(state)
+                var app = AppCodec.undeploy(bytes).getAppId()
+                AppCodec.validate(app, "1")
+                edit.remove(app)
+            } else if (method == "rollback") {
+                this.requireOwner(state)
+                var d = PlatformCodec.deployment(state, PlatformCodec.rollbackRequest(bytes).getAppId())
+                if (d.getPreviousVersion().length == 0) { throw "PLATFORM_PRECONDITION: no previous deployment version" }
+                var rollback = PlatformCodec.rollback(d)
+                edit.deployment(rollback)
+                response = rollback.toByteArray()
+            } else if (method == "deploy") {
+                this.requireOwner(state)
+                var r = AppCodec.deploy(bytes)
+                AppCodec.validate(r.getAppId(), r.getVersion())
+                if (r.getWorkersCount() < 1 || r.getWorkersCount() > 32) { throw "PLATFORM_INPUT: provide 1–32 candidate nodes" }
+                var count = r.getReplicas()
+                if (count == 0) { count = r.getWorkersCount() }
+                if (count < 1 || count > r.getWorkersCount()) { throw "PLATFORM_INPUT: invalid desired replica count" }
+                var prior = PlatformCodec.deployment(state, r.getAppId())
+                if (prior.getAppId().length == 0 && state.getDeploymentsCount() >= 32) { throw "PLATFORM_PRECONDITION: deployment capacity reached" }
+                var digest = r.getArtifactSha256()
+                if (digest.length == 0) { digest = Artifacts.digest() }
+                if (!Artifacts.validDigest(digest)) { throw "PLATFORM_INPUT: invalid worker bundle digest" }
+                var desired = PlatformCodec.desired(r, prior, digest)
+                var seen = setOf<String>()
+                var available = 0
+                for (var node in PlatformCodec.requestedWorkers(r)) {
+                    validateNodeId(node)
+                    if (seen.contains(node)) { throw "PLATFORM_INPUT: duplicate candidate node" }
+                    seen.add(node)
+                    var g = PlatformCodec.grant(state, node)
+                    if (!this.backendGrant(g, desired)) { throw "PLATFORM_DENIED: candidate requires matching trusted backend-replica grant" }
+                    if (this.eligible(state, desired, node)) { available = available + 1 }
+                    for (var i = 0; i < state.getDeploymentsCount(); i++) {
+                        var other = state.getDeployments(i)
+                        if (other.getAppId() != r.getAppId() && AppCodec.targets(other.toByteArray(), node)) { throw "PLATFORM_PRECONDITION: node already hosts another backend" }
                     }
                 }
-                return GrpcResponse(10, "assignment replaced; fetch the current assignment", new Byte[0])
-            } finally { this.lock.unlock() }
-        } catch (String error) { return GrpcResponse(3, "invalid readiness report", new Byte[0]) }
-    }
-
-    private GrpcResponse forWorker(String node, String session) {
-        for (var current in this.deployments.values()) {
-            if (AppCodec.targets(current, node)) {
-                return GrpcResponse(0, "", AppCodec.assigned(current, this.gateway, this.signer.issue(current, node, session, this.ttl)))
+                if (prior.getAppId().length == 0 && available < count) { throw "PLATFORM_PRECONDITION: enough eligible workers must join before initial deployment" }
+                if (this.dataEndpoint(state, PlatformCodec.dataService(r)).length == 0) { throw "PLATFORM_PRECONDITION: register a trusted data service first" }
+                if (PlatformCodec.same(prior, r, digest)) { return GrpcResponse(0, "", prior.toByteArray()) }
+                edit.deployment(desired)
+                response = desired.toByteArray()
+            }
+            if (this.store.comparePut(read.revision(), edit.bytes())) {
+                if (method == "deploy" || method == "rollback") {
+                    var requested = AppCodec.deployment(response)
+                    for (var node in PlatformCodec.candidates(requested)) { this.cooldown.remove(node) }
+                }
+                var observed = this.reconcile()
+                if (method == "deploy" || method == "rollback") {
+                    var app = AppCodec.deployment(response).getAppId()
+                    return GrpcResponse(0, "", this.reported(PlatformCodec.deployment(observed, app)).toByteArray())
+                }
+                return GrpcResponse(0, "", observed.toByteArray())
             }
         }
-        return GrpcResponse(0, "", new Byte[0])
+        throw "PLATFORM_CONFLICT: metadata update busy; retry"
     }
 
-    private GrpcResponse snapshot() {
-        var result = AppCodec.listing()
-        for (var current in this.deployments.values()) { result.add(current) }
-        return GrpcResponse(0, "", result.bytes())
+    private void validateGrant(NodeGrant g) {
+        validateNodeId(g.getNodeId())
+        AppCodec.validate(g.getAppId(), "1")
+        if (g.getRolesCount() < 1 || g.getRolesCount() > 4 || g.getSlots() < 1 || g.getSlots() > 16 ||
+            g.getVersionsCount() < 1 || g.getVersionsCount() > 8 || g.getCapabilitiesCount() > 8) { throw "PLATFORM_INPUT: invalid role, slot, version or capability count" }
+        var roles = setOf<Int>()
+        for (var i = 0; i < g.getRolesCount(); i++) {
+            var role = g.getRolesValue(i)
+            if (role < 1 || role > 5 || roles.contains(role)) { throw "PLATFORM_INPUT: invalid/duplicate role" }
+            roles.add(role)
+        }
+        if ((PlatformCodec.role(g, "backend-replica") || PlatformCodec.role(g, "data-service") || PlatformCodec.role(g, "media-origin")) && !g.getTrusted()) {
+            throw "PLATFORM_DENIED: privileged service roles require trusted placement"
+        }
+        for (var i = 0; i < g.getVersionsCount(); i++) { AppCodec.validate("version", g.getVersions(i)) }
+        for (var i = 0; i < g.getCapabilitiesCount(); i++) {
+            var kind = g.getCapabilities(i)
+            if (kind != "text.uppercase.v1" && kind != "media.invert.v1") { throw "PLATFORM_INPUT: unsupported bundled task capability" }
+        }
+    }
+
+    private Bool backendGrant(NodeGrant g, Deployment d) {
+        return g.getTrusted() && !g.getDraining() && PlatformCodec.role(g, "backend-replica") &&
+            g.getAppId() == d.getAppId() && PlatformCodec.version(g, d.getVersion())
+    }
+    private Bool eligible(PlatformState state, Deployment d, String node) {
+        if (!this.backendGrant(PlatformCodec.grant(state, node), d) || !this.registry.onlineNode(node) || this.registry.digest(node) != d.getArtifactSha256()) { return false }
+        var cooldown = this.cooldown.get(node)
+        return cooldown == null || cooldown <= System.nanoTime()
+    }
+    private void requireOwner(PlatformState state) {
+        if (state.getControllerId() != this.instance || state.getControllerExpiresUnixMs() <= System.currentTimeMillis()) {
+            throw "PLATFORM_PRECONDITION: connect workers/deployments to controller " + state.getControllerNode() + " at " + state.getControllerEndpoint()
+        }
+    }
+    public void tick() {
+        if (this.gateway.length == 0) { return }
+        this.lock.lock()
+        try { this.reconcile() } finally { this.lock.unlock() }
+    }
+    private PlatformState reconcile() {
+        for (var retry = 0; retry < 32; retry++) {
+            var read = this.store.read()
+            var state = PlatformCodec.state(read.value())
+            if (this.gateway.length == 0) { return state }
+            var edit = new PlatformEditor(state)
+            var now = System.currentTimeMillis()
+            if (state.getControllerId() != this.instance && state.getControllerExpiresUnixMs() > now) { return state }
+            var changed = false
+            var epoch = state.getControllerEpoch()
+            if (state.getControllerId() != this.instance) { epoch = epoch + 1L }
+            if (state.getControllerId() != this.instance || state.getControllerExpiresUnixMs() - now < this.ownerMs / 2L) {
+                edit.owner(this.instance, this.node, this.endpoint, epoch, now + this.ownerMs)
+                changed = true
+            }
+            var allocated = setOf<String>()
+            for (var i = 0; i < state.getDeploymentsCount(); i++) {
+                var d = state.getDeployments(i)
+                var placement = new DeploymentEditor(d)
+                for (var r = 0; r < d.getReplicasCount(); r++) {
+                    var node = d.getReplicas(r).getNodeId()
+                    var keep = this.eligible(state, d, node)
+                    if (!this.registry.onlineNode(node) && System.nanoTime() - this.began < this.graceMs * 1000000L) { keep = this.backendGrant(PlatformCodec.grant(state, node), d) }
+                    var report = this.reports.get(node)
+                    if (report != null) {
+                        if (!report.ready && report.revision == d.getRevision() && System.nanoTime() - report.unreadySince > this.graceMs * 1000000L) {
+                            keep = false
+                            this.cooldown.put(node, System.nanoTime() + this.graceMs * 1000000L)
+                        }
+                    }
+                    if (keep && !allocated.contains(node) && placement.size() < d.getDesiredReplicas()) { placement.add(node); allocated.add(node) }
+                }
+                for (var node in PlatformCodec.candidates(d)) {
+                    if (placement.size() < d.getDesiredReplicas() && !placement.contains(node) && !allocated.contains(node) && this.eligible(state, d, node)) {
+                        placement.add(node)
+                        allocated.add(node)
+                    }
+                }
+                var next = placement.finish()
+                if (next.getRevision() != d.getRevision()) { edit.deployment(next); changed = true }
+            }
+            if (!changed) { return state }
+            if (this.store.comparePut(read.revision(), edit.bytes())) { return edit.state() }
+        }
+        throw "PLATFORM_CONFLICT: reconciliation busy"
+    }
+    private Deployment assigned(PlatformState state, String node) {
+        for (var i = 0; i < state.getDeploymentsCount(); i++) {
+            var d = state.getDeployments(i)
+            if (AppCodec.targets(d.toByteArray(), node)) { return d }
+        }
+        return PlatformCodec.deployment(state, "")
+    }
+    private String dataEndpoint(PlatformState state, String service) {
+        var d = PlatformCodec.service(state, service)
+        var g = PlatformCodec.grant(state, service)
+        if (!g.getTrusted() || g.getDraining() || !PlatformCodec.role(g, "data-service")) { return "" }
+        return d.getEndpoint()
+    }
+    private Byte[] forWorker(PlatformState state, String node, String session) {
+        var generation = this.registry.sessionGeneration(node, session)
+        if (generation == 0L) { throw "PLATFORM_CONFLICT: session replaced" }
+        var g = PlatformCodec.grant(state, node)
+        var d = this.assigned(state, node)
+        var dataService = "data-01"
+        var app = PlatformCodec.deployment(state, g.getAppId())
+        if (app.getDataService().length > 0) { dataService = app.getDataService() }
+        var data = this.dataEndpoint(state, dataService)
+        var expiry = System.currentTimeMillis() + this.ttl
+        if (expiry > state.getControllerExpiresUnixMs()) { expiry = state.getControllerExpiresUnixMs() }
+        var tunnel = ""
+        var access = ""
+        var tasks = ""
+        if (d.getAppId().length > 0 && this.backendGrant(g, d)) {
+            tunnel = this.signer.backend(d, g, session, generation, state.getControllerEpoch(), expiry)
+            if (data.length > 0) { access = this.dataSigner.access(g, session, generation, state.getControllerEpoch(), expiry, "data") }
+        }
+        if (g.getTrusted() && !g.getDraining() && PlatformCodec.role(g, "media-origin") && data.length > 0) { access = this.dataSigner.access(g, session, generation, state.getControllerEpoch(), expiry, "data") }
+        if (g.getTrusted() && PlatformCodec.version(g, "1.0.0") && this.registry.digest(node) == Artifacts.digest() &&
+            (PlatformCodec.role(g, "worker") || PlatformCodec.role(g, "media-processor")) && data.length > 0) {
+            tasks = this.dataSigner.access(g, session, generation, state.getControllerEpoch(), expiry, "tasks")
+        }
+        return PlatformCodec.assignment(d, g, this.gateway, tunnel, data, access, tasks)
+    }
+    private Deployment reported(Deployment d) {
+        var result = new DeploymentEditor(d)
+        for (var i = 0; i < d.getReplicasCount(); i++) {
+            var node = d.getReplicas(i).getNodeId()
+            result.add(node)
+            var report = this.reports.get(node)
+            if (report != null) {
+                if (report.revision == d.getRevision()) { result.report(node, report.ready && this.registry.onlineNode(node), report.detail, report.reported) }
+            }
+        }
+        return result.finish()
     }
 }
 
-DeploymentController applicationController(NodeRegistry registry, String adminToken) {
+DeploymentController applicationController(NodeRegistry registry, String adminToken, EtcdKV kv, String node, String endpoint) {
     return DeploymentController(registry, adminToken, Environment.text("CP_GATEWAY_ENDPOINT", ""),
-        Environment.text("CP_GATEWAY_KEY_FILE", ""), Environment.number("CP_TUNNEL_TTL_MS", 300000, 10000, 300000) as Long)
+        Environment.text("CP_GATEWAY_KEY_FILE", ""), Environment.text("CP_DATA_KEY_FILE", Environment.text("CP_GATEWAY_KEY_FILE", "")),
+        Environment.number("CP_TUNNEL_TTL_MS", 300000, 10000, 300000) as Long, EtcdStateStore(kv) as StateStore, node, endpoint)
 }

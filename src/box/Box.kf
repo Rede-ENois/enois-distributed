@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 // Owns the services in dependency order: etcd, API backend, then public balancer.
 // start/run/close belong to the process owner; close may also run from its shutdown hook.
 class Box {
+    private DeploymentController deploymentController
     private EtcdService etcd
     private GrpcServer api
     private GrpcLoadBalancer balancer
@@ -71,6 +72,17 @@ class Box {
 
     void applications(DeploymentController controller) {
         if (this.started || this.closed.get()) { throw "BOX002: configure applications before starting the CP" }
+        this.deploymentController = controller
+        this.api.handleResponse("enois.runtime.v1.Platform/Grant", (request: Byte[]) -> controller.grant(request))
+        this.api.handleResponse("enois.runtime.v1.Platform/Drain", (request: Byte[]) -> controller.drain(request))
+        this.api.handleResponse("enois.runtime.v1.Platform/RegisterDataService", (request: Byte[]) -> controller.service(request))
+        this.api.handleResponse("enois.runtime.v1.Platform/Inspect", (request: Byte[]) -> controller.inspect(request))
+        this.api.handleResponse("enois.runtime.v1.Platform/Rollback", (request: Byte[]) -> controller.rollback(request))
+        this.balancer.route("enois.runtime.v1.Platform/Grant")
+        this.balancer.route("enois.runtime.v1.Platform/Drain")
+        this.balancer.route("enois.runtime.v1.Platform/RegisterDataService")
+        this.balancer.route("enois.runtime.v1.Platform/Inspect")
+        this.balancer.route("enois.runtime.v1.Platform/Rollback")
         this.api.handleResponse("enois.application.v1.Applications/Deploy", (request: Byte[]) -> controller.deploy(request))
         this.api.handleResponse("enois.application.v1.Applications/List", (request: Byte[]) -> controller.list(request))
         this.api.handleResponse("enois.application.v1.Applications/Undeploy", (request: Byte[]) -> controller.undeploy(request))
@@ -103,6 +115,13 @@ class Box {
         }
         while (!this.stopped.await(this.intervalMs as Long, TimeUnit.MILLISECONDS)) {
             this.etcd.poll()
+            this.reconcile()
+        }
+    }
+
+    public void reconcile() {
+        if (this.deploymentController != null) {
+            try { this.deploymentController.tick() } catch (String error) { println("enois-cp: application reconciliation unavailable; retrying") }
         }
     }
 

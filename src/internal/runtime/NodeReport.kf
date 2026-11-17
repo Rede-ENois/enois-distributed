@@ -1,0 +1,2 @@
+package internal.runtime
+record NodeReport(String session, String revision, Bool ready, String detail, Long reported, Long unreadySince) { }

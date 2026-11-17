@@ -10,7 +10,7 @@ fi
 
 "${MVN:-mvn}" -B -q compile dependency:build-classpath \
     -Drevision="$enois_version" -Dmdep.includeScope=runtime -Dmdep.outputFile=target/classpath.txt
-rm -rf target/kof target/enois-cp target/enoisctl target/enois-worker target/enois-gateway target/enois-example-data
+rm -rf target/kof target/enois-cp target/enoisctl target/enois-worker target/enois-gateway target/enois-example-data target/enois-data
 "${KOF:-kof}" build --target jvm --output target/kof \
     --classpath "target/classes:$(cat target/classpath.txt)"
 test -f target/kof/engine/grpc/GrpcClient.class
@@ -26,7 +26,7 @@ runtime_stage=$(mktemp -d "$PWD/target/.runtime.XXXXXX")
 trap 'rm -rf "$runtime_stage"' EXIT
 mkdir -p "$runtime_stage/bin" "$runtime_stage/lib/deps"
 "$jar_cmd" --create --file "$runtime_stage/lib/common.jar" -C target/classes .
-for app in enois-cp enois-worker enoisctl enois-gateway enois-example-data; do
+for app in enois-cp enois-worker enoisctl enois-gateway enois-example-data enois-data; do
     "$jar_cmd" --create --file "$runtime_stage/lib/$app.jar" -C "target/$app" .
     install -m 755 scripts/launcher.sh "$runtime_stage/bin/$app"
 done

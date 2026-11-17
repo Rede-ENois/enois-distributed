@@ -1,0 +1,32 @@
+package internal.data_access
+import internal.data_access.DataPlane
+import internal.data_access.DataHttpListener
+import internal.data_access.DataHttpHandler
+import internal.data_access.PrivateText
+import internal.state.JournalStateStore
+import internal.state.StateStore
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+class DataNode {
+    private JournalStateStore store
+    private DataHttpListener listener
+    private CountDownLatch stopped
+    private AtomicBoolean closed
+    public constructor(String host, Int port, String directory, String app, String keyFile, String operatorFile, Long leaseMs, Int maxJobs) {
+        this.store = new JournalStateStore(directory)
+        try {
+            var plane = DataPlane(this.store as StateStore, keyFile, PrivateText.read(operatorFile), app, leaseMs, maxJobs)
+            this.listener = new DataHttpListener(host, port, plane as DataHttpHandler)
+        } catch (String error) { this.store.close(); throw error }
+        this.stopped = new CountDownLatch(1)
+        this.closed = new AtomicBoolean(false)
+    }
+    public void run() {
+        this.listener.start()
+        println("enois-data: listening on " + this.listener.port())
+        this.stopped.await()
+    }
+    public void close() {
+        if (this.closed.compareAndSet(false, true)) { this.stopped.countDown(); this.listener.close(); this.store.close() }
+    }
+}

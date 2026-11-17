@@ -1,329 +1,248 @@
-# Run an application through the cluster (M2)
+# Applications, trusted replicas and delegated jobs
 
-M2 proves the path from a joined worker to an accessible backend. The backend
-and database are **generic examples** for now. They do not define Énóis's eventual
-application schema or choose its production database.
-
-The release includes `enois-gateway` and `enois-example-data` alongside the CP,
-worker, and CLI. The worker contains a small versioned example backend (`1.0.0`),
-or it can forward to an operator-installed HTTP backend on loopback.
+M3 runs a generic backend on explicitly trusted replicas, reached through the
+Kof gateway. Replicas use `enois-data` for all records and jobs. Helpers claim
+versioned tasks from that data service; application traffic and job payloads do
+not go through the CP. The real Java backend is the next integration stage.
 
 ```mermaid
 flowchart LR
-    Admin[enoisctl deploy] --> CP[enois-cp]
-    Worker[enois-worker] -->|register, heartbeat, assignment, readiness| CP
-    Client[HTTP client] --> Gateway[enois-gateway]
-    Worker -->|outbound gRPC long poll and responses| Gateway
-    Gateway -. request carried by tunnel .-> Worker
-    Worker --> Backend[Loopback backend]
-    Backend --> API[Trusted Data Access API]
-    API --> Store[Authoritative persistent store]
+    Client --> Gateway
+    Gateway -->|replica-initiated tunnel| Replica[Trusted backend replicas]
+    Replica -->|authorized API| Data[enois-data]
+    Helper[Trusted task/media helpers] -->|claim, renew, candidate result| Data
+    Data --> Store[(Single-owner durable adapter)]
+    Client -->|authenticated media HTTP / Range| Data
+    CP -. grants and assignments .-> Replica
+    CP -. execution grants .-> Helper
+    CP --> Etcd[(Desired state and discovery)]
 ```
 
-Workers initiate connections to both the CP and gateway. No inbound worker port
-is required. The example backend's listener is bound to loopback and owned by
-the worker process. Routing uses active, ready tunnels and signed assignments;
-there is no CP lookup for an HTTP request. Application data never goes into etcd.
+## Data service versus data-node membership
 
-`enois-example-data` is the first example of the **trusted data plane**: it owns
-persistent storage behind a narrow API. The [next-step design](system/data_plane.md)
-keeps database access there, adds a replaceable storage adapter and trusted-service
-placement, and plans identity, authorization and HA for M3–M4. The current example
-is not a production data-service cluster or an isolated multi-tenant database.
+`enois-data` is the dedicated trusted data-node executable within the data plane.
+M3 runs one process owning one authoritative journal. The CP's `data-service`
+command registers its approved endpoint for discovery; it does not make the
+running process join, heartbeat or authenticate itself to the CP.
 
-For the next phase, see [backend replicas, media nodes and delegated work](system/backend_execution.md).
-The frontend will use a trusted replica pool, with specialized execution behind
-explicit task contracts. M2 currently proves transport to generic backends; it
-does not yet distinguish replica trust roles, dispatch tasks, serve large media,
-or validate the real Java application's frontend contract.
+M4 will add a dedicated CP-approved data-node admission lifecycle and multiple
+registered data nodes per database group. One node will own the authoritative
+write path; other members will have explicit standby/read/API-serving roles.
+Promotion must fence the previous owner at storage before writes resume. These
+nodes do not join the CP/etcd voting cluster. See the
+[data-node design](system/data_plane.md#dedicated-data-nodes-and-database-authority-m4).
+Do not run independent copies of `DATA_DIR` as if they were replicas.
 
-For a step-by-step request trace and the Kof/Java implementation boundary, read
-[how the gateway works](gateway.md). The gateway carries requests to a worker's
-local backend over its outbound tunnel; the backend itself calls Data Access APIs.
+## Start the trusted fixture
 
-## Local walkthrough
+Build with `./scripts/build.sh`, or use the `bin/` commands from an executable
+release. The examples use source-tree launchers and separate foreground terminals.
+Use an existing etcd v3.6 endpoint (or create a managed cluster using
+[init/join](clusters.md)). Never put application records or media in etcd.
 
-Build once with `./scripts/build.sh`, or use an extracted release and replace
-`scripts/` with `bin/`. Run each long-lived command in its own terminal from the
-same directory. Default ports below must be free. Everything runs in the
-foreground; only CP `init`/`join` installs a systemd service.
+Create three private files on the appropriate trusted hosts. Signing keys are
+shared only between the CP and their corresponding verifier. Workers receive
+short-lived signed grants, never the signing keys or the data operator token.
 
-### 1. Prepare separate credentials
-
-On the trusted CP/gateway/data machine:
-
-```sh
-umask 077
-mkdir -p var/m2
-openssl rand -hex 32 > var/m2/gateway.key
-openssl rand -hex 32 > var/m2/write.token
+```bash
+mkdir -p var/m3
+chmod 700 var/m3
+(umask 077; openssl rand -hex 32 > var/m3/gateway.key)
+(umask 077; openssl rand -hex 32 > var/m3/data.key)
+(umask 077; openssl rand -hex 32 > var/m3/operator.token)
 ```
 
-`gateway.key` is shared **only between CP and gateway**, with mode `600`.
-`write.token` authorizes the example's test writes; keep it on the data service
-and test client. Neither file is installed on workers. Worker enrollment and
-CP administration continue to use their separate existing tokens.
+Start the gateway, data service and standalone CP:
 
-### 2. Start the gateway
-
-```sh
-GATEWAY_KEY_FILE="$PWD/var/m2/gateway.key" ./scripts/enois-gateway
+```bash
+GATEWAY_KEY_FILE="$PWD/var/m3/gateway.key" ./scripts/enois-gateway
 ```
 
-HTTP listens on `8080`; worker tunnels listen on `50061`. `/healthz` means the
-gateway process is running, not that an application has a ready worker.
-
-### 3. Start the trusted example data service
-
-```sh
-EXAMPLE_WRITE_TOKEN_FILE="$PWD/var/m2/write.token" \
-  EXAMPLE_DATA_DIR="$PWD/var/m2/data" EXAMPLE_APP_ID=demo \
-  ./scripts/enois-example-data
+```bash
+DATA_KEY_FILE="$PWD/var/m3/data.key" \
+DATA_OPERATOR_TOKEN_FILE="$PWD/var/m3/operator.token" \
+DATA_DIR="$PWD/var/m3/data" ./scripts/enois-data
 ```
 
-It listens on loopback port `8090` by default. It exposes public GETs and
-authorized PUT/DELETE at `/v1/apps/demo/records/KEY`. Keys contain 1–128 ASCII
-letters, digits, dots, underscores, or dashes; values are opaque bytes up to
-1 MiB. The store uses atomic file replacement, file/directory fsync, and one
-process lock. Restarting the data service preserves committed records. Its
-storage files and credentials stay on this trusted machine.
-
-### 4. Start a CP with gateway configuration
-
-```sh
-export CP_ADMIN_TOKEN='<administrator-secret-with-at-least-32-characters>'
+```bash
+CP_ADMIN_TOKEN='<your existing administrator token>' \
+ETCD_ENDPOINT=http://127.0.0.1:2379 \
 CP_GATEWAY_ENDPOINT=http://127.0.0.1:50061 \
-  CP_GATEWAY_KEY_FILE="$PWD/var/m2/gateway.key" ./scripts/enois-cp
+CP_GATEWAY_KEY_FILE="$PWD/var/m3/gateway.key" \
+CP_DATA_KEY_FILE="$PWD/var/m3/data.key" ./scripts/enois-cp
 ```
 
-This uses standalone mode. An external etcd can be configured as usual; the M0
-etcd diagnostic may report failures while M2 requests continue. Managed CPs use
-the same application settings. See the service configuration instructions below.
+For managed CP services, supply these CP settings during setup; private key files
+must be absolute paths acceptable to the root service. See [services](services.md).
+All CP candidates need consistent signing keys. `CP_DATA_KEY_FILE` defaults to
+`CP_GATEWAY_KEY_FILE` for development compatibility; separate keys are preferred.
 
-### 5. Enroll and run two workers
+In the administration terminal, set `CP_ENDPOINT` and `CP_ADMIN_TOKEN` (or
+`CP_STATE_DIR` for the saved managed credential). Grant discovery authority first:
 
-In an administration terminal with the same `CP_ADMIN_TOKEN`:
-
-```sh
-./scripts/enoisctl register worker-01
-./scripts/enoisctl register worker-02
+```bash
+./scripts/enoisctl grant data-01 data-service trusted
+./scripts/enoisctl data-service data-01 http://127.0.0.1:8090 1.0.0
+./scripts/enoisctl grant replica-a backend-replica trusted
+./scripts/enoisctl grant replica-b backend-replica trusted
+./scripts/enoisctl grant replica-c backend-replica trusted
+./scripts/enoisctl grant helper worker,media-processor trusted 2 text.uppercase.v1,media.invert.v1
 ```
 
-Copy each returned token into its worker's command, in separate terminals:
+`grant NODE ROLES TRUST [SLOTS [CAPABILITIES [APP [VERSIONS]]]]` defaults to one
+slot, no task capabilities, app `demo`, version `1.0.0`. Roles are administrator
+policy, separate from node-bound enrollment credentials. Community grants can be
+recorded, but M3 never issues community execution grants. Backend/data/media-origin
+roles require trusted placement. A self-reported health or runtime digest cannot
+promote a node to any role.
 
-```sh
-CP_ENDPOINT=http://127.0.0.1:50051 WORKER_NODE_ID=worker-01 \
-  WORKER_TOKEN='<token-for-worker-01>' WORKER_APPS_ENABLED=true \
-  EXAMPLE_DATA_ENDPOINT=http://127.0.0.1:8090 ./scripts/enois-worker
+Enroll each execution node, then run its agent on its host:
+
+```bash
+./scripts/enoisctl register replica-a
+# Copy only the returned enrollment token to the execution host.
+CP_ENDPOINT=http://127.0.0.1:50051 WORKER_NODE_ID=replica-a \
+WORKER_TOKEN='<issued enrollment token>' WORKER_APPS_ENABLED=true ./scripts/enois-worker
 ```
 
-```sh
-CP_ENDPOINT=http://127.0.0.1:50051 WORKER_NODE_ID=worker-02 \
-  WORKER_TOKEN='<token-for-worker-02>' WORKER_APPS_ENABLED=true \
-  EXAMPLE_DATA_ENDPOINT=http://127.0.0.1:8090 ./scripts/enois-worker
-```
+Repeat for `replica-b`, `replica-c` and `helper`. The data-service endpoint and
+gateway tunnel endpoint must be reachable from execution hosts; use actual host
+addresses across machines. `DATA_HOST` defaults to loopback; set it to the data
+host’s private address for remote replicas. No inbound agent listener is required. The data service
+is separately operated; registering its discovery record does not start it.
 
-On separate machines, use the reachable CP, gateway, and data-service addresses.
-Set `EXAMPLE_DATA_HOST=0.0.0.0` on the data host and restrict access to the trusted
-network. `CP_GATEWAY_ENDPOINT` must be reachable **from workers**, not just the CP.
-Keep both workers and deployment commands pinned to the same CP for M2. Existing
-M1 workers keep membership-only behavior unless `WORKER_APPS_ENABLED=true`.
-
-### 6. Assign the backend and inspect readiness
-
-```sh
-./scripts/enoisctl nodes
-./scripts/enoisctl deploy demo 1.0.0 worker-01,worker-02
+```bash
+./scripts/enoisctl deploy demo 1.0.0 replica-a,replica-b,replica-c 2 data-01
 ./scripts/enoisctl deployments
+./scripts/enoisctl platform
 ```
 
-Deployment requires the administrator credential and workers already Online on
-that CP. One application per worker and up to 32 workers per deployment are
-supported. Repeating the same app/version/target set preserves its revision.
-Changing it creates a new revision. An unavailable or unsupported backend is
-reported unready; Online membership alone cannot make it routable.
+Two candidates are placed; the third is spare capacity. Initial deployment needs
+enough live compatible candidates. CP metadata in `/enois/runtime/platform/v1`
+persists grants, discovery, candidates, desired count, artifact identity and
+placement generations. High-frequency heartbeat/readiness reports stay local.
 
-The worker fetches its assignment, starts the example artifact, probes
-`/healthz` and `/version`, and reports readiness independently of its heartbeat.
-`deployments` displays the latest worker report and timestamp; gateway tunnel
-liveness decides actual request eligibility. The CP never returns tunnel tokens
-in administrative deployment listings.
+## Records and atomic delegation
 
-### 7. Read and write through one gateway URL
+The gateway accepts small buffered REST calls under `/apps/APP/`. Only ready,
+trusted backend replicas obtain gateway credentials. Helpers cannot become REST
+backends through task capability alone.
 
-```sh
-curl -i http://127.0.0.1:8080/apps/demo/version
-curl -i http://127.0.0.1:8080/apps/demo/healthz
-curl -i -X PUT -H "Authorization: Bearer $(cat var/m2/write.token)" \
-  --data-binary 'hello from the cluster' \
-  http://127.0.0.1:8080/apps/demo/records/greeting
-curl -i http://127.0.0.1:8080/apps/demo/records/greeting
-curl -i http://127.0.0.1:8080/apps/demo/records/greeting
+```bash
+curl -H "Authorization: Bearer $(cat var/m3/operator.token)" \
+  -X PUT --data-binary 'hello' http://127.0.0.1:8080/apps/demo/records/greeting
+curl http://127.0.0.1:8080/apps/demo/records/greeting
+
+curl -H "Authorization: Bearer $(cat var/m3/operator.token)" \
+  -X PUT --data-binary 'hello task' http://127.0.0.1:8080/apps/demo/posts/post-1
+DATA_OPERATOR_TOKEN_FILE="$PWD/var/m3/operator.token" ./scripts/enoisctl job post-1
 ```
 
-Requests rotate between ready workers. `X-Enois-Worker`, `X-Enois-App`, and
-`X-Enois-Version` identify the route chosen by the gateway. Both workers read
-and write the same authoritative store. A PUT without the test authorization
-returns `401`; public GETs require no credential. The backend forwards the
-client's authorization to the trusted API; it stores no database credential.
-This shared write capability is for testing on trusted infrastructure, pending
-M4's real caller identity and scoped authorization.
+`PUT /posts/ID` atomically stores the input and durable `text.uppercase.v1` job
+intent. Repeating identical input with that ID returns the existing job; changed
+input returns 409. Helpers pull work directly from `enois-data`, renew their
+attempt leases, and submit candidates. The data plane recomputes the deterministic
+fixture transformation before authoritative completion. Job results are protobuf
+messages; `enoisctl job ID` and `jobs` format them for people.
 
-Remove the assignment with:
+The backend uses its data workload grant for every data operation. It forwards
+the caller's test operator bearer as a separate user-write capability; possessing
+a backend grant alone cannot write. Public REST reads are a property of this demo
+backend; direct data reads require credentials. This test bearer is deliberately
+not a production frontend identity system.
 
-```sh
-./scripts/enoisctl undeploy demo
+```bash
+export DATA_ENDPOINT=http://127.0.0.1:8090
+export DATA_OPERATOR_TOKEN_FILE="$PWD/var/m3/operator.token"
+./scripts/enoisctl jobs
+./scripts/enoisctl cancel-job post-1
+curl -H "Authorization: Bearer $(cat var/m3/operator.token)" \
+  http://127.0.0.1:8090/v1/apps/demo/metrics
 ```
 
-Connected workers stop their owned backend and withdraw their tunnel. An
-operator-installed backend remains the operator's process; forwarding stops.
+Cancellation is cooperative: it prevents authoritative completion, even if remote
+computation already ran. Successful jobs cannot be cancelled. A timeout can leave
+an uncertain response; query/retry using the same operation ID. Delivery and
+computation can repeat, while fenced, deduplicated commits prevent repeated
+publication. There is no exactly-once execution guarantee.
 
-## Bring a generic HTTP backend
+## Media fixture and separate serving path
 
-Run/install your backend separately, then opt the worker into forwarding mode:
+The deliberately small media fixture accepts binary PGM (`P5`, dimensions up to
+128 × 128, max value 255). It inverts pixels; it is not a production transcoder.
+Upload `/media/quarantine/KEY`, then `POST /jobs/ID?kind=media.invert.v1&input=KEY`
+through the demo backend with the same test write authorization. Only an eligible
+media processor receives the input. Candidates remain unpublished until the data
+plane validates them and commits publication with job completion.
 
-```sh
-CP_ENDPOINT=http://10.0.0.11:50051 WORKER_NODE_ID=worker-03 \
-  WORKER_TOKEN='<its-enrollment-token>' WORKER_APPS_ENABLED=true \
-  WORKER_APP_MODE=http WORKER_BACKEND_ENDPOINT=http://127.0.0.1:9000 \
-  ./scripts/enois-worker
-# Administration terminal, after worker-03 joins:
-./scripts/enoisctl deploy my-api 2.3.4 worker-03
+Download directly from the trusted media HTTP path:
+
+```bash
+curl -H "Authorization: Bearer $(cat var/m3/operator.token)" \
+  -H 'Range: bytes=11-12' \
+  http://127.0.0.1:8090/v1/apps/demo/media/published/ID
 ```
 
-The local backend must return HTTP `200` from `/healthz` and `/version`; the
-version response body must equal `2.3.4` after trimming whitespace. Other request
-paths, query strings, methods, bytes, and supported headers are forwarded after
-removing `/apps/my-api`. Loopback endpoints are required; HTTP redirects are not
-followed. The example database/API is optional in this mode. Provision external
-artifacts on each worker yourself; M2 does not download arbitrary executable
-code or images from a deployment request.
+This endpoint supports authenticated GET/HEAD, ETag and a single explicit byte
+range (`bytes=START-END` or `START-`). Invalid/unsatisfiable ranges return 416.
+Quarantine/candidate objects have no download endpoint. Changing or deleting an
+input invalidates its published derivative. Media-origin grants permit published
+reads, not record access or task execution. M3 serves media in the trusted data
+process; independent origins, large object streaming, user download grants and
+CDNs remain later integrations. Do not send large media through the REST tunnel.
 
-Supported request methods are GET, HEAD, POST, PUT, PATCH, DELETE, and OPTIONS.
-Forwarded request headers are Authorization, Content-Type, Accept, If-Match,
-If-None-Match, and X-Request-ID; response headers are Content-Type, ETag,
-Cache-Control, and X-Request-ID. Bodies are buffered up to 1 MiB in each direction.
-Streaming, WebSockets, cookie forwarding, arbitrary response headers, and browser
-CORS policy are outside this adapter. Backend-specific APIs may need a broader
-adapter contract later.
+## Recovery, compatibility and limits
 
-## Before integrating the Java backend
-
-Use the generic mode above to validate M2 first. It is not a blanket compatibility
-guarantee for a Java social-network backend: the header allowlist excludes
-Cookie/Set-Cookie, redirects and range headers, and bodies remain buffered and
-bounded. Audit the frontend's auth/session/CSRF/CORS, public path, upload/download
-and streaming needs before adding individually tested proxy/media contracts.
-
-The [integration sequence](system/backend_execution.md#integrating-the-existing-java-backend)
-places the real backend after M3 and before M4. Initially use trusted replicas,
-with the Java persistence layer adapted to Data Access APIs. Database connections
-and credentials stay exclusively in the data plane; verify replica/worker
-operation with DB access denied. Specialized workers receive approved bounded
-tasks and scoped API grants. M3's generic role/task fixtures and the real
-backend's integration acceptance are separate gates.
-
-## Configuration
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `CP_GATEWAY_ENDPOINT` | empty | Worker-reachable tunnel URL; deployments return code 9 until configured |
-| `CP_GATEWAY_KEY_FILE` | required when configured | Private HMAC key file shared only with gateway |
-| `CP_TUNNEL_TTL_MS` | `300000` | Assignment credential lifetime, 10000–300000 ms |
-| `GATEWAY_KEY_FILE` | required | Same key bytes as the CP; 32–4096 bytes, private file |
-| `GATEWAY_HTTP_HOST` | `0.0.0.0` | Public HTTP listener bind address |
-| `GATEWAY_HTTP_PORT` | `8080` | Public HTTP port |
-| `GATEWAY_TUNNEL_PORT` | `50061` | Outbound worker gRPC destination port |
-| `WORKER_APPS_ENABLED` | `false` | Set exactly `true` to fetch assignments and run tunnels |
-| `WORKER_APP_MODE` | `example` | Embedded versioned example or `http` forwarding |
-| `WORKER_BACKEND_ENDPOINT` | empty | Required loopback HTTP(S) endpoint in `http` mode |
-| `EXAMPLE_DATA_ENDPOINT` | required in example mode | Trusted example Data Access API reachable from worker |
-| `EXAMPLE_DATA_HOST` | `127.0.0.1` | Data service bind address |
-| `EXAMPLE_DATA_PORT` | `8090` | Data service port |
-| `EXAMPLE_APP_ID` | `demo` | Sole application namespace exposed by this data service |
-| `EXAMPLE_DATA_DIR` | `var/example-data` | Persistent data root, separate from release |
-| `EXAMPLE_WRITE_TOKEN_FILE` | required | Private test-write token, at least 32 characters |
-
-To configure an existing managed CP, stop its unit and repeat its original
-`init` or `join` command from the new release with the same `CP_STATE_DIR`,
-`CP_GATEWAY_ENDPOINT`, and an **absolute**, protected `CP_GATEWAY_KEY_FILE` path.
-The installer saves these non-secret settings and optional TTL across restarts;
-the key bytes remain in their private file. Repeating setup while the unit is
-active refuses changed settings. Use a root-owned location such as
-`/etc/enois/gateway.key`, without untrusted parent directories. The gateway/data
-executables run in the foreground; service installation for them is operator work.
-
-## Failure semantics and limits
-
-- Assignment and readiness RPCs require the current, unexpired NodeRegistry
-  session. Signed gateway credentials bind app, version, revision, node, session,
-  issue time, and expiry. Workers receive a scoped credential, never the signing key.
-- The gateway verifies credentials locally and routes only ready tunnels polled
-  within 2.5 seconds with an unexpired lease. Selection is round robin. It can
-  retain at most 1024 worker mailboxes, eight pending requests per worker, and
-  128 admitted application requests globally. No eligible/capable worker returns
-  `503`; a request waiting five seconds returns `504`.
-- Work is correlated by request ID and never automatically replayed. A timeout
-  or lost worker response can leave a write's outcome unknown. Read back the
-  result before retrying; generic write idempotency is an application concern.
-- During a CP outage, existing ready tunnels keep serving until their signed
-  credentials expire (five minutes by default). Heartbeats and assignment RPCs
-  retry independently. Clock synchronization between CP, gateway, and workers is required.
-- M2 desired state is **in memory on one CP**. CP restart clears deployments;
-  rejoined workers withdraw absent assignments. Redeploy explicitly. Enrollment
-  and application data persist independently. Managed etcd membership does not
-  make deployments or worker sessions shared across CPs.
-- Undeploy/session replacement reaches connected workers on polling; disconnected
-  old credentials can remain valid until expiry. The gateway fences an older
-  session/revision after observing a newer signed lease. This is bounded lease
-  authorization, not immediate global revocation or full M3/M4 fencing.
-- The example data service is a single authoritative process with durable local
-  storage, without replication, multi-record transactions, or production database
-  integration. Preserve its directory. Public reads and shared test writes are
-  intentional; isolate all listeners and credentials on trusted networks.
-- CP/gateway tunnel listeners and the example HTTP services are plaintext.
-  Public Internet deployment, per-node mTLS, strong caller authorization,
-  sandboxing, durable scheduling/reconciliation, rolling updates, and HA remain
-  later milestones. Readiness checks do not prove contributor honesty.
-
-## Wire API
-
-[applications.proto](../proto/enois/control/v1/applications.proto) defines the
-`enois.application.v1.Applications` unary service: administrator-authenticated
-`Deploy`, `List`, and `Undeploy`, plus session-authenticated `GetAssignment` and
-`Report`. Invalid requests return code 3, missing administrator credentials 16,
-unjoined/offline deployment targets 9, unknown worker sessions 5, and stale
-sessions or assignment reports 10. Empty assignments tell workers to stop.
-
-`enois.application.v1.WorkerTunnel/Exchange` acknowledges a correlated response
-and long-polls up to 500 ms for the next request. Invalid/expired credentials
-return 16; an older replaced lease or concurrent ready poll returns 10.
-Invalid response frames return 3, retained-session capacity returns 8, shutdown
-returns 14 and unexpected internal failures return 13. An unready
-exchange can withdraw a tunnel while a poll is outstanding. Workers reuse the
-channel and apply a two-second poll deadline. Work is buffered unary traffic,
-not a streaming gRPC service.
+- `drain NODE` removes a replica from placement and stops new helper claims.
+  Existing helper attempts may renew/finish. `resume NODE` makes it eligible again.
+  A compatible live spare replaces an offline/unready replica; without a spare,
+  the healthy remaining replica continues serving.
+- A CP controller holds a revision-fenced owner lease in etcd. Other CPs can
+  inspect or update grants/discovery, but cannot issue assignments while another
+  owner is live. Pin execution nodes and deployment commands to that owner.
+  Restart restores desired state; agents rejoin with new sessions. Controller
+  replacement increments its epoch. Transparent worker failover across CPs is M4.
+- Gateway/data grants expire no later than controller ownership (10 seconds by
+  default). Routing uses no synchronous CP call, but stops after that bounded
+  outage. Keep trusted hosts' clocks synchronized. Authorization changes take
+  effect on refreshed grants or expiry; immediate global revocation is not claimed.
+- CP pins the installed worker and common jars by SHA-256. Workers verify the
+  expected digest before execution. Use matching packaged releases. M3 distributes
+  the bundled artifact through the release archive; it does not download arbitrary
+  application code. `http` mode gates an operator-owned loopback backend by
+  `/healthz` and `/version`; its installation remains the operator's responsibility.
+- Redeploy changes version/revision and re-evaluates candidates. `rollback APP`
+  restores the previous version and digest with a new generation. Matching runtime
+  artifacts and version grants must still be available. This is a reconciled
+  replacement, not a zero-downtime rolling-update guarantee.
+- Default attempt lease: 1.5 seconds (`DATA_ATTEMPT_LEASE_MS`); deadline: 60 seconds;
+  maximum three attempts; 1–16 granted slots per node. Task bodies/results and
+  record values are limited to 64 KiB. Job retention is bounded at 128
+  (`DATA_MAX_JOBS` can lower it), records at 256, objects at 512, node fences at 128,
+  and a checkpoint at 48 MiB. Capacity returns 503, never an unbounded queue.
+- The single-owner adapter uses locking, checksum verification, fsync and atomic
+  checkpoint replacement. Only `enois-data` opens it. Preserve the entire data
+  directory and keys; back up while stopped. Corruption refuses startup rather
+  than resetting acknowledged data. It has no replication or automatic retention
+  cleanup; archive/rotation and a production database adapter remain future work.
+- When helpers disappear, REST records remain available and jobs stay bounded in
+  durable storage. Rejoined approved helpers reclaim expired attempts. No recursive
+  delegation or arbitrary local fallback runs on replicas. Queue age and running
+  counts are available from the operator metrics endpoint. JDBC connections are
+  zero in this fixture; measure real DB pool pressure during Java integration.
 
 ## Validation
 
-Use the commands below as the **pre-M3 M2 gate**. They validate the existing generic
-backend/store and HTTP adapter, not future replica/media/task roles. Preserve
-that baseline during M3, then apply the
-[real backend integration checks](system/backend_execution.md#sequence-and-acceptance-gates).
+`./scripts/test.sh` builds six executables, runs the 61-test Kof suite and installed-runtime
+service checks, then runs `scripts/test-application.py`. The process test uses an
+isolated real etcd, two active replicas plus a spare, one two-slot helper, a gateway
+and data service. It covers role/version admission, consistent records, delegated
+jobs/media, interruption, CP/data restart, replica replacement/drain, cancellation,
+helper loss and overload, and prints fixture REST latency percentiles.
 
-`./scripts/test.sh` includes application admission/session checks, lease tampering
-and expiry, tunnel readiness/correlation/replacement, and the process acceptance
-script. After building, run that script alone with:
-
-```sh
-python3 scripts/test-application.py
-# Validate the same path using an extracted release:
-python3 scripts/test-application.py /absolute/path/to/extracted/enois-distributed-vVERSION-linux-x86_64
-```
-
-It starts isolated CP, gateway, data service, and worker processes; verifies both
-workers serve the same data; checks version mismatch, unauthorized writes,
-concurrent reads, body limits, data-service persistence/recovery, CP-independent
-requests, explicit redeployment after CP restart, one worker's abrupt loss,
-undeploy, and a generic operator backend. It uses free loopback ports and private
-temporary state, never host units or the running system CP.
+Set `ETCD_BIN` to a local v3.6 binary. Otherwise the process test downloads pinned
+v3.6.5 and verifies SHA-256 into `target/`; it never configures host services.
+`./scripts/test-release.sh ARCHIVE.tar.gz` repeats acceptance from an extracted
+runtime. Policy tests additionally exercise stale/duplicate/invalid results,
+durable generations, media visibility, changed input, corruption and store locking.
+`enois-example-data` remains the legacy M2 fixture; new deployments use `enois-data`.

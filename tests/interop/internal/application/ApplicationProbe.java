@@ -15,6 +15,8 @@ public final class ApplicationProbe {
     }
     public static boolean leases() throws Exception {
         String file = keyFile(); var signer = new LeaseSigner(file);
+        internal.runtime.Artifacts.verify(internal.runtime.Artifacts.digest());
+        try { internal.runtime.Artifacts.verify("0".repeat(64)); return false; } catch(IllegalArgumentException expected) {}
         byte[] d = AppCodec.create(AppCodec.deploy(AppCodec.deployRequest("admin", "demo", "1.0.0", "worker-a")));
         String token = signer.issue(d, "worker-a", "session-a", 30000);
         var lease = signer.verify(token);

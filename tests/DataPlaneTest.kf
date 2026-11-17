@@ -1,0 +1,35 @@
+import internal.data_access.DataPlane
+import internal.data_access.DataHttpHandler
+import internal.data_access.DataProbe
+import internal.application.ApplicationProbe
+import internal.state.MemoryStateStore
+import internal.state.JournalStateStore
+import internal.state.StateStore
+
+test "trusted data plane validates durable jobs generations dedup roles and media publication" {
+    var key = ApplicationProbe.keyFile()
+    var directory = DataProbe.directory()
+    var store = new JournalStateStore(directory)
+    try {
+        assert(DataProbe.ownership(directory))
+        var plane = DataPlane(store as StateStore, key, DataProbe.SECRET, "demo", 500L, 128)
+        assert(DataProbe.policy(plane as DataHttpHandler, key))
+    } finally { store.close() }
+    var reopened = new JournalStateStore(directory)
+    try {
+        var recovered = DataPlane(reopened as StateStore, key, DataProbe.SECRET, "demo", 500L, 128)
+        assert(DataProbe.recovery(recovered as DataHttpHandler, key))
+    } finally { reopened.close() }
+    assert(DataProbe.corruption(directory))
+}
+
+
+test "job capacity rejects atomically and invalid candidates stop at the attempt bound" {
+    var store = new MemoryStateStore()
+    var key = ApplicationProbe.keyFile()
+    var plane = DataPlane(store as StateStore, key, DataProbe.SECRET, "demo", 500L, 2)
+    assert(DataProbe.bounds(plane as DataHttpHandler, key))
+    var userStore = new MemoryStateStore()
+    var boundary = DataPlane(userStore as StateStore, key, DataProbe.longSecret(), "demo", 500L, 2)
+    assert(DataProbe.userCapability(boundary as DataHttpHandler, key))
+}

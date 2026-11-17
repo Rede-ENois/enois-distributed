@@ -1,0 +1,205 @@
+package internal.data_access
+
+import internal.data_access.DataDecision
+import internal.data_access.DataCodec
+import internal.data_access.DataEditor
+import internal.data_access.FixtureTransforms
+import internal.runtime.Artifacts
+import runtime.protocol.DataState
+import runtime.protocol.AccessLease
+import runtime.protocol.Job
+import application.protocol.HttpRequest
+import java.lang.System
+
+// Generic durable execution policy. All authoritative state stays in the data plane.
+class JobEngine {
+    private String app
+    private Long leaseMs
+    private Int maxJobs
+    private Int maxAttempts
+    public constructor(String app, Long leaseMs, Int maxJobs, Int maxAttempts) {
+        this.app = app
+        this.leaseMs = leaseMs
+        this.maxJobs = maxJobs
+        this.maxAttempts = maxAttempts
+    }
+    private Bool backend(AccessLease actor) {
+        return actor.getAudience() == "operator" || (actor.getAudience() == "data" && DataCodec.role(actor, "backend-replica"))
+    }
+    private void writer(AccessLease actor, Bool write) {
+        if (!this.backend(actor) || !write) { throw "DATA_DENIED: backend and test-user write authority required" }
+    }
+    private Bool supports(AccessLease actor, String kind) {
+        if (actor.getAudience() != "tasks" || !actor.getTrusted() || !DataCodec.capability(actor, kind)) { return false }
+        if (kind == "text.uppercase.v1") { return DataCodec.role(actor, "worker") }
+        if (kind == "media.invert.v1") { return DataCodec.role(actor, "media-processor") }
+        return false
+    }
+    private Long expiry(AccessLease actor, Job job) {
+        var expiry = System.currentTimeMillis() + this.leaseMs
+        if (expiry > actor.getExpiresUnixMs()) { expiry = actor.getExpiresUnixMs() }
+        if (expiry > job.getDeadlineUnixMs()) { expiry = job.getDeadlineUnixMs() }
+        return expiry
+    }
+    public DataDecision handle(String route, HttpRequest request, AccessLease actor, DataState state, DataEditor edit, Bool write) {
+        var method = request.getMethod()
+        var body = request.getBody().toByteArray()
+        if (route == "/tasks/claim" && method == "POST") { return this.claim(body, actor, state, edit) }
+        if ((route == "/tasks/renew" || route == "/tasks/result") && method == "POST") { return this.complete(route, body, actor, state, edit) }
+        if (route == "/jobs" && method == "GET") {
+            if (!this.backend(actor)) { throw "DATA_DENIED: backend data grant required" }
+            return DataDecision(200, DataCodec.reply(200, DataCodec.jobs(state), "application/x-protobuf"), false)
+        }
+        if (route.startsWith("/posts/") && method == "PUT") {
+            this.writer(actor, write)
+            var id = route.substring(7)
+            if (!DataCodec.key(id) || body.length > 65536) { throw "DATA_INPUT: invalid post ID/size" }
+            var kind = DataCodec.query(request, "task", "text.uppercase.v1")
+            var hash = DataCodec.hash(kind + ":" + id) + Artifacts.sha256(body)
+            var prior = DataCodec.job(state, id)
+            if (prior.getId().length > 0) {
+                if (prior.getRequestHash() != hash) { throw "DATA_CONFLICT: operation ID reused with different input" }
+                return DataDecision(200, DataCodec.reply(200, prior.toByteArray(), "application/x-protobuf"), false)
+            }
+            if (!FixtureTransforms.supported(kind) || state.getJobsCount() >= this.maxJobs || state.getRecordsCount() >= 256) { throw "DATA_CAPACITY: job/record capacity or task kind unavailable" }
+            FixtureTransforms.run(kind, body)
+            var version = state.getRecordSequence() + 1L
+            edit.record(DataCodec.record(id, body, version))
+            var job = DataCodec.queued(id, kind, id, version, body, this.app, hash, System.currentTimeMillis() + 60000L)
+            edit.job(job)
+            return DataDecision(201, DataCodec.reply(201, job.toByteArray(), "application/x-protobuf"), true)
+        }
+        if (route.startsWith("/jobs/")) {
+            var id = route.substring(6)
+            var cancel = false
+            if (id.endsWith("/cancel")) { id = id.substring(0, id.length - 7); cancel = true }
+            if (!DataCodec.key(id)) { throw "DATA_INPUT: invalid job ID" }
+            if (!this.backend(actor)) { throw "DATA_DENIED: backend data grant required" }
+            var job = DataCodec.job(state, id)
+            if (cancel && method == "POST") {
+                this.writer(actor, write)
+                if (job.getId().length == 0) { return DataDecision(404, DataCodec.text(404, "job not found"), false) }
+                if (job.getStatusValue() == 3) { throw "DATA_CONFLICT: completed job cannot be cancelled" }
+                var cancelled = DataCodec.status(job, 5, "cancelled")
+                edit.job(cancelled)
+                return DataDecision(200, DataCodec.reply(200, cancelled.toByteArray(), "application/x-protobuf"), true)
+            }
+            if (method == "GET") {
+                if (job.getId().length == 0) { return DataDecision(404, DataCodec.text(404, "job not found"), false) }
+                return DataDecision(200, DataCodec.reply(200, job.toByteArray(), "application/x-protobuf"), false)
+            }
+            if (method == "POST" && !cancel) {
+                this.writer(actor, write)
+                var kind = DataCodec.query(request, "kind", "text.uppercase.v1")
+                var key = DataCodec.query(request, "input", "")
+                var input = DataCodec.record(state, key)
+                if (!DataCodec.key(key) || input.getVersion() == 0L || !FixtureTransforms.supported(kind)) { throw "DATA_INPUT: existing input and task version required" }
+                FixtureTransforms.run(kind, input.getValue().toByteArray())
+                var hash = kind + ":" + key + ":" + input.getVersion()
+                if (job.getId().length > 0) {
+                    if (job.getRequestHash() != hash) { throw "DATA_CONFLICT: operation ID reused" }
+                    return DataDecision(200, DataCodec.reply(200, job.toByteArray(), "application/x-protobuf"), false)
+                }
+                if (state.getJobsCount() >= this.maxJobs) { throw "DATA_CAPACITY: durable job retention bound reached" }
+                var created = DataCodec.queued(id, kind, key, input.getVersion(), input.getValue().toByteArray(), this.app, hash, System.currentTimeMillis() + 60000L)
+                edit.job(created)
+                return DataDecision(201, DataCodec.reply(201, created.toByteArray(), "application/x-protobuf"), true)
+            }
+        }
+        if (route.startsWith("/media/quarantine/") && method == "PUT") {
+            this.writer(actor, write)
+            var key = route.substring(18)
+            if (!DataCodec.key(key) || state.getObjectsCount() >= 512 || state.getRecordsCount() >= 256) { throw "DATA_CAPACITY: invalid media key or object capacity reached" }
+            FixtureTransforms.run("media.invert.v1", body)
+            var version = state.getRecordSequence() + 1L
+            edit.record(DataCodec.record(key, body, version))
+            edit.object(DataCodec.object(this.app, "quarantine/" + key, body, "", version, false))
+            return DataDecision(201, DataCodec.text(201, "quarantined"), true)
+        }
+        if (route.startsWith("/media/published/") && (method == "GET" || method == "HEAD")) {
+            if (!this.backend(actor) && !(actor.getAudience() == "data" && DataCodec.role(actor, "media-origin"))) { throw "DATA_DENIED: media data grant required" }
+            var id = route.substring(17)
+            var asset = DataCodec.object(state, "published/" + id)
+            var job = DataCodec.job(state, id)
+            if (!asset.getPublished() || job.getStatusValue() != 3 || DataCodec.record(state, job.getInputKey()).getVersion() != asset.getInputVersion()) {
+                return DataDecision(404, DataCodec.text(404, "published media not found"), false)
+            }
+            return DataDecision(200, DataCodec.range(asset, DataCodec.header(request, "Range")), false)
+        }
+        return DataDecision(404, DataCodec.text(404, "unknown data operation"), false)
+    }
+    private DataDecision claim(Byte[] bytes, AccessLease actor, DataState state, DataEditor edit) {
+        if (actor.getAudience() != "tasks" || !actor.getTrusted()) { throw "DATA_DENIED: trusted execution grant required" }
+        var request = DataCodec.parseClaim(bytes)
+        if (actor.getDraining() || request.getFreeSlots() < 1) { return DataDecision(204, DataCodec.reply(204, new Byte[0], "application/x-protobuf"), false) }
+        var active = 0
+        var now = System.currentTimeMillis()
+        for (var i = 0; i < state.getJobsCount(); i++) {
+            var job = state.getJobs(i)
+            if (job.getStatusValue() == 2 && job.getNodeId() == actor.getNodeId() && job.getLeaseExpiresUnixMs() > now) { active = active + 1 }
+        }
+        if (active >= actor.getSlots()) { return DataDecision(204, DataCodec.reply(204, new Byte[0], "application/x-protobuf"), false) }
+        var changed = false
+        for (var i = 0; i < state.getJobsCount(); i++) {
+            var job = state.getJobs(i)
+            if ((job.getStatusValue() == 1 || (job.getStatusValue() == 2 && job.getLeaseExpiresUnixMs() <= now)) && this.supports(actor, job.getKind())) {
+                if (job.getDeadlineUnixMs() <= now || job.getAttempts() >= this.maxAttempts) {
+                    edit.job(DataCodec.status(job, 4, "deadline or attempt bound reached"))
+                    changed = true
+                } else if (DataCodec.record(state, job.getInputKey()).getVersion() != job.getInputVersion()) {
+                    edit.job(DataCodec.status(job, 5, "input changed or deleted"))
+                    changed = true
+                } else {
+                    var claimed = DataCodec.claimed(job, actor, this.expiry(actor, job))
+                    edit.job(claimed)
+                    return DataDecision(200, DataCodec.reply(200, DataCodec.attemptBytes(claimed), "application/x-protobuf"), true)
+                }
+            }
+        }
+        return DataDecision(204, DataCodec.reply(204, new Byte[0], "application/x-protobuf"), changed)
+    }
+    private DataDecision complete(String route, Byte[] bytes, AccessLease actor, DataState state, DataEditor edit) {
+        var id = ""
+        var attempt = ""
+        var output = new Byte[0]
+        if (route == "/tasks/result") {
+            var r = DataCodec.result(bytes)
+            id = r.getJobId(); attempt = r.getAttemptId(); output = r.getOutput().toByteArray()
+        } else {
+            var r = DataCodec.renew(bytes)
+            id = r.getJobId(); attempt = r.getAttemptId()
+        }
+        var job = DataCodec.job(state, id)
+        if (!this.supports(actor, job.getKind()) || job.getNodeId() != actor.getNodeId() || job.getSessionId() != actor.getSessionId() || job.getAttemptId() != attempt) {
+            throw "DATA_CONFLICT: stale or wrong task attempt"
+        }
+        if (route == "/tasks/result" && job.getStatusValue() == 3 && job.getResultHash() == Artifacts.sha256(output)) {
+            return DataDecision(200, DataCodec.reply(200, job.toByteArray(), "application/x-protobuf"), false)
+        }
+        if (job.getStatusValue() != 2 || job.getLeaseExpiresUnixMs() <= System.currentTimeMillis() || job.getDeadlineUnixMs() <= System.currentTimeMillis()) { throw "DATA_CONFLICT: task lease expired or replaced" }
+        if (DataCodec.record(state, job.getInputKey()).getVersion() != job.getInputVersion()) {
+            edit.job(DataCodec.status(job, 5, "input changed or deleted"))
+            return DataDecision(409, DataCodec.text(409, "stale input; publication rejected"), true)
+        }
+        if (route == "/tasks/renew") {
+            var renewed = DataCodec.renewed(job, this.expiry(actor, job))
+            edit.job(renewed)
+            return DataDecision(200, DataCodec.reply(200, DataCodec.attemptBytes(renewed), "application/x-protobuf"), true)
+        }
+        if (output.length > 65536) { throw "DATA_INPUT: candidate exceeds 64 KiB" }
+        if (job.getKind() == "media.invert.v1") {
+            if (state.getObjectsCount() >= 512) { throw "DATA_CAPACITY: media retention capacity reached" }
+            edit.object(DataCodec.object(this.app, "candidate/" + id + "/" + attempt, output, id, job.getInputVersion(), false))
+        }
+        if (!FixtureTransforms.valid(job.getKind(), job.getInput().toByteArray(), output)) {
+            var status = 1
+            if (job.getAttempts() >= this.maxAttempts) { status = 4 }
+            edit.job(DataCodec.status(job, status, "candidate rejected"))
+            return DataDecision(409, DataCodec.text(409, "candidate rejected; no publication"), true)
+        }
+        var completed = DataCodec.finished(job, output)
+        edit.job(completed)
+        if (job.getKind() == "media.invert.v1") { edit.object(DataCodec.object(this.app, "published/" + id, output, id, job.getInputVersion(), true)) }
+        return DataDecision(200, DataCodec.reply(200, completed.toByteArray(), "application/x-protobuf"), true)
+    }
+}

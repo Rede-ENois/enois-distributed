@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+enois_root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+if [[ ! -x "$enois_root/target/enois/bin/enois-data" ]]; then
+    printf 'Build the data service first with ./scripts/build.sh\n' >&2
+    exit 1
+fi
+exec "$enois_root/target/enois/bin/enois-data" "$@"

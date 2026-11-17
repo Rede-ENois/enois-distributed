@@ -72,7 +72,7 @@ class ClusterNode {
         var registry = NodeRegistry(this.heartbeatMs, this.offlineMs, credentials as WorkerCredentials, this.adminToken)
         this.etcd = EtcdService(this.client, this.config.nodeId(), "/enois/config/message", this.timeoutMs)
         this.box = Box(this.etcd, this.config.backendPort(), this.config.port(), this.pollMs, registry)
-        this.box.applications(applicationController(registry, this.adminToken))
+        this.box.applications(applicationController(registry, this.adminToken, kv, this.config.nodeId(), this.config.cp()))
         this.box.cluster(coordinator)
         this.box.start() // Bind both CP listeners before any learner promotion.
         if (!this.config.bootstrap() && this.learner) {
@@ -93,6 +93,7 @@ class ClusterNode {
                 }
             }
             this.etcd.poll()
+            this.box.reconcile()
         }
     }
 

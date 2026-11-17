@@ -1,8 +1,10 @@
-# Trusted data plane — direction after M2
+# Trusted data plane
 
-Status: proposed architecture and delivery sequence. M2 implements the generic
-example described in [application operations](../applications.md); the production
-service, identity, database adapters, cache, and HA below are future work.
+Status: M3 implements `enois-data`, an authenticated generic record/job/media
+service with a single-owner durable adapter. [Application operations](../applications.md)
+describes its working API, limits and recovery. The production DB adapters,
+secret-provider integration, user identity, cache and HA discussed below remain
+design work. The real Java backend is integrated after M3 and before M4.
 
 The [architecture sketch](../assets/arch.png) identifies a useful boundary:
 trusted services own database access, while workers contribute bounded execution.
@@ -33,16 +35,94 @@ here means outside the CP/etcd lifecycle, not exposed to the public Internet.
 | Database | Authoritative application records and transactional write outcomes | Worker/CP membership or deployment coordination |
 | Trusted secret provider | DB credential material, rotation, service-scoped delivery | Permission for workers to retrieve data-service secrets |
 
-A proposed `enois-data` executable would run the trusted Data Access service.
-This name is reserved here for planning; it is not a runnable command today.
-`enois-example-data` remains the M2 demonstration until the service contract and
-adapter boundary are implemented. Trusted-service placement must be an explicit
+`enois-data` now runs the M3 generic Data Access service and owns record/job
+transactions, durable attempt fences and verified media publication.
+`enois-example-data` remains a legacy M2 demonstration. Trusted-service placement must be an explicit
 administrator decision; ordinary worker enrollment cannot grant that role.
 
 Local development can co-locate these processes. Production isolation also needs
 separate service identities and network/host permissions. A root-run CP on the
 same host can read other services' files; a diagram or executable split alone
 does not enforce credential isolation. Place trusted data services accordingly.
+
+## Dedicated data nodes and database authority (M4)
+
+A **data node** is a dedicated trusted node running `enois-data` as part of the
+trusted data plane. It has its own identity, lifecycle and CP membership, just as
+a CP node does. Its role is distinct from a backend replica, task worker or CP
+voter. Adding a data node must not add an etcd member or grant control-plane
+administration. The data service is the API hosted by that node; the data plane
+is the wider architectural boundary, not the name of one process.
+
+M3 currently provides the executable, a trusted `data-service` role grant, and
+administrator-registered endpoint discovery. `enoisctl data-service ...` writes
+that discovery record. The data process itself has no authenticated CP join,
+heartbeat or membership lease, and it can start without contacting the CP.
+Endpoint registration is therefore not yet the complete data-node lifecycle.
+
+M4 must deliver that lifecycle before multiple data nodes are treated as a
+managed group:
+
+1. An administrator approves a stable data-node ID, its endpoint, application/
+   database group and permitted primary/standby/read-serving role. The CP issues
+   a node-bound bootstrap credential scoped to data-node admission. Worker and
+   CP-join tokens cannot admit a data node; a data token cannot add a CP/etcd voter.
+2. The data node authenticates its join and exchanges bootstrap approval for its
+   own service identity/session. The CP validates the approved binding and records
+   membership separately from database readiness and database write authority.
+   Ordinary worker enrollment cannot create this trusted membership.
+3. The node reports liveness and storage/authority readiness, reconnects after CP
+   restart, and supports explicit drain, identity rotation and revocation. CP
+   discovery advertises only eligible endpoints with bounded freshness. Joining
+   never silently initializes a second independent database or resets saved data.
+4. A registered node may serve only operations allowed by its current role and
+   database-authority state. Registration alone never makes a node authoritative.
+   Protected serving begins after admission and required readiness checks; loss
+   of CP connectivity follows a declared bounded validity policy.
+
+### Multiple nodes, one authoritative writer
+
+A logical database group may have several registered data nodes, but **exactly
+one may commit authoritative application/job writes while the group is writable**.
+During unsafe handoff or loss of authority there may be no writable node; the
+system must reject or defer writes rather than permit two independent writers.
+The initial deployment has one database group; future independent groups can
+have their own authority without creating competing writers for the same data.
+
+| Data-node role | Planned authority |
+| --- | --- |
+| Primary / authoritative node | Own the group's authoritative write path, atomic record/job/publication commits and controlled migrations through its storage adapter |
+| Standby | Recover and verify the required state, remain ineligible for writes until a fenced promotion completes |
+| Read-serving/API node | Proxy to the authority or use an explicitly supported read adapter with declared freshness; never accept independent authoritative writes |
+
+Clients address a logical data service/database group rather than pinning each
+backend to a physical primary. Discovery can publish multiple eligible API
+endpoints and the current authority. Non-primary nodes route authoritative
+mutations to that owner or return a bounded unavailability response. Application
+requests still do not perform synchronous CP lookups. Backends and task workers
+continue to use Data Access APIs and receive no DB credentials or direct DB access.
+
+Primary selection and promotion require a monotonically increasing authority
+epoch and enforcement at the authoritative storage/transaction boundary. Every
+write and controlled migration must carry current authority; the adapter/store
+must reject an old owner's epoch even if that process is still running or its
+endpoint remains cached. A CP lease, heartbeat timeout or routing update alone
+cannot prevent a partitioned former primary from writing. If an adapter cannot
+fence the old owner and establish safe recovery, automatic promotion is disabled.
+
+The CP manages approved membership, desired topology and authority coordination
+metadata; it does not hold application data or DB credentials. Database-native
+replication/primary election and the data-node primary role are separate concerns
+that the selected adapter must reconcile. CP controller ownership is also a
+separate lease from database write authority. More CP or data nodes do not
+replicate a database by themselves.
+
+M4 acceptance must cover wrong-role/token joins, restart/rejoin, drain/revocation,
+primary crash and network partition, returning stale primaries, concurrent
+promotion attempts, standby catch-up, bounded read consistency, and acknowledged
+write/job/publication preservation. Include backup/restore and migration ownership.
+Two independent `DATA_DIR` copies are not replicas, and multiple processes must
+not open M3's single-owner journal as a substitute for this protocol.
 
 ## Proposed topology
 
@@ -117,7 +197,7 @@ The image remains an ideation artifact. These written decisions refine its label
    A shared DNS name or front proxy can expose separate control and data routes;
    the data routes must reach independent services even when CP handlers stop.
    A stricter single-entry policy would need a data-plane proxy, not a CP database
-   proxy. M2 currently uses a separate `EXAMPLE_DATA_ENDPOINT`.
+   proxy. M3 discovers the data endpoint through administrator-granted service records.
 2. **etcd belongs to coordination.** CPs distribute discovery/policy snapshots
    through their API. Workers and trusted data services need no direct etcd
    access. etcd stores desired state, identities/policy metadata and secret
@@ -189,11 +269,12 @@ inside the data plane. A production adapter needs bounded connection pools,
 transactions, schema-version checks and a controlled migration path. Its database account should permit only
 the required data operations; use a separate migration identity.
 
-The M2 file store permits one process owner. Starting more API replicas with
-independent copies would create separate authorities; sharing its directory is
-also unsupported. Multiple trusted API replicas require a shared authoritative
-store/adapter that supports concurrent access, or a separately designed storage
-service that owns the single writer. Replicating the API does not replicate data.
+The M2 file store and M3 journal each permit one process owner. Independent
+copies create separate authorities; sharing their directory is unsupported.
+Multiple registered data nodes must follow the single-authority group model
+above, using a storage/replication adapter that can enforce safe authority handoff.
+Additional API/read nodes do not gain independent write authority. Replicating
+the API does not replicate data.
 
 A successful write must acknowledge the authoritative commit. Use database-native
 transactions and expected record versions to detect concurrent updates. For
@@ -213,7 +294,8 @@ authoritative writes or a database replica by periodic synchronization.
 | --- | --- |
 | CP unavailable | Existing endpoints and locally validated grants work within their validity/freshness window; enrollment and policy changes wait |
 | Required grant expired, revoked, unknown, or policy too stale | Reject protected operations; do not fall back to unrestricted access |
-| One trusted API replica lost | Route subsequent requests to another ready replica of the same service/store; recover placement separately |
+| Non-authoritative data node lost | Route eligible reads/API calls to another ready member of the same group; retain the current write authority |
+| Authoritative data node lost or partitioned | Stop unsafe writes; promote a caught-up eligible standby only with storage-enforced fencing and a new authority epoch |
 | Database unavailable or commit uncertain | Bound waits and report unavailability/unknown outcome; never report an uncommitted write as successful |
 | Cache unavailable | Use authoritative reads if capacity/policy permit; otherwise shed load |
 | Worker disconnected during a write | Reconcile via the operation ID; never blindly replay a write through another worker |
@@ -234,7 +316,8 @@ bearer credentials or sensitive bodies.
 | M3, delegation/recovery | Generic durable tasks/attempts, bounded dispatch, result fencing and media publication fixtures | Worker/replica loss and duplicate results preserve authoritative state and trust boundaries |
 | Integration, after M3 and before M4 | Adapt Java persistence to Data Access APIs; run two trusted replicas with frontend/media/delegation compatibility | Real workflows pass fault/load tests; replicas/workers have no DB credentials and cannot connect directly to the DB |
 | M4, protected community execution | Workload identity, scoped user/task/data grants, isolation, rotation and bounded revocation | Wrong-role, cross-app/tenant, expired/revoked requests and forged artifacts are rejected; private inputs stay trusted |
-| M4, availability | Replicate gateways/data APIs against a concurrent authoritative store; validate DB/media backup/restore and telemetry | Failures preserve acknowledged records and declared authorization/consistency guarantees |
+| M4, data-node membership | Dedicated CP-approved data-node admission, scoped identity, heartbeat/readiness, restart, drain and revocation | Worker/CP tokens cannot join as data nodes; membership alone grants no database write authority |
+| M4, availability | Multiple registered data nodes per database group, one fenced authoritative writer, eligible read/standby nodes and gateway HA; validate DB/media backup/restore | Old primaries cannot commit; safe promotion and failures preserve acknowledged records and declared consistency |
 | Later optimization | Trusted cache, then approved worker/media-edge caching if justified | Measured benefit, isolation, invalidation and stale-data tests |
 
 The [backend execution plan](backend_execution.md#sequence-and-acceptance-gates)

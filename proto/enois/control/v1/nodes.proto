@@ -28,6 +28,7 @@ message RegisterNodeRequest {
   string node_id = 1;
   string instance_id = 2; // Random per agent process; reused on registration retry.
   string address = 3; // Descriptive only; the CP does not dial this address.
+  string runtime_digest = 5;
   string enrollment_token = 4;
 }
 message RegisterNodeResponse {
@@ -58,5 +59,6 @@ message Node {
   int64 last_seen_unix_ms = 6;
   bool agent_healthy = 7; // Latest self-report, not application readiness.
   string detail = 8;
+  string runtime_digest = 9;
 }
 message ListNodesResponse { repeated Node nodes = 1; }

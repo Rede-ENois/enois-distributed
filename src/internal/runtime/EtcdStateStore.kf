@@ -1,0 +1,15 @@
+package internal.runtime
+import internal.state.StateStore
+import internal.state.StoreRead
+import internal.control.coordinator.EtcdKV
+import internal.control.coordinator.EtcdCodec
+class EtcdStateStore implements StateStore {
+    private EtcdKV kv
+    public constructor(EtcdKV kv) { this.kv = kv }
+    public StoreRead read() {
+        var bytes = this.kv.read("/enois/runtime/platform/v1")
+        return new StoreRead(EtcdCodec.revision(bytes), EtcdCodec.value(bytes))
+    }
+    public Bool comparePut(Long revision, Byte[] value) { return this.kv.comparePut("/enois/runtime/platform/v1", revision, value) }
+    public void close() { }
+}

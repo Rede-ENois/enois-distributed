@@ -103,63 +103,47 @@ Success: the same API hostname serves requests from both workers, and committed
 application data remains consistent. See the [application guide](../applications.md)
 for a runnable walkthrough and failure semantics.
 
-M2 desired state is CP-local and volatile. Existing tunnels survive CP outages
-only until their signed lease expires. Deployments must be reissued after CP
-restart. The generic store is not a production replicated database. Artifact
-registry/downloads, durable reconciliation, global membership routing/fencing,
-and automatic replica recovery remain M3–M4 work.
+The original M2 kept deployment intent in memory. M3 below supersedes that
+limitation with durable desired state and explicit role grants. The generic
+backend/store remain fixtures rather than the production application/database.
 
-### Before M3 — Validation and backend execution design
+### M2 validation and execution design (delivered)
 
-Validate M2 as the regression baseline using the generic backend/store and the
-existing test and packaged-runtime acceptance commands in the
-[application guide](../applications.md#validation). These checks prove the current
-transport path; they do not validate the future Java backend or media behavior.
-Keep runtime changes before M3 limited to failures found by these checks or an
-explicitly tested compatibility requirement. The M3 and integration stages below
-remain planned until their implementation and acceptance gates are delivered.
+The M2 transport/HTTP/gateway regression tests remain part of the M3 suite. The
+[backend execution design](../system/backend_execution.md) and
+[data-plane design](../system/data_plane.md) define a small trusted REST replica
+pool with separate specialized helpers. The trusted data plane exclusively owns
+application persistence, credentials, transactions and durable jobs. Java replicas
+must use its APIs before integration; direct SQL is not a migration mode.
 
-The [backend execution design](../system/backend_execution.md) now refines the
-[data-plane direction](../system/data_plane.md) around a Java social-network-style
-backend. A small **trusted backend replica** pool answers gateway requests and
-coordinates work delegated to specialized media/general execution nodes. Every
-full replica handling private data or user authority must be trusted. More
-community workers add eligible task capacity; they do not automatically become
-full REST replicas. Roles, task grants and trusted placement remain future work.
+## Milestone 3 — Recovery and delegated execution foundations (implemented with generic fixtures)
 
-The trusted data plane exclusively owns application DB access and credentials.
-Replicas and workers use authorized Data Access APIs, including for durable jobs
-and shared application state. Adapt the Java backend's persistence bindings before
-integration; direct SQL from a replica is not an allowed migration mode. The CP
-and gateway also remain outside the database boundary.
+Delivered on trusted infrastructure with generic fixtures, preserving the M2
+request path. Process acceptance runs two trusted backend replicas, a compatible
+spare and one two-slot general/media helper. [Application operations](../applications.md)
+documents commands, migration and limits.
 
-## Milestone 3 — Recovery and delegated execution foundations
-
-Implement this on trusted infrastructure with generic fixtures, preserving M2's
-working path. Add at least a third execution node for specialized/delegation tests;
-use two explicitly trusted backend replicas when testing gateway failover.
-
-1. Persist desired state, role grants, app/version compatibility, placement,
+1. **Delivered:** Persist desired state, role grants, app/version compatibility, placement,
    assignment generations and service discovery in etcd; keep high-frequency
    heartbeats in memory. Recover that state after CP restart. Nodes cannot grant
    themselves trust or roles. Task/media payloads and application records stay
    outside etcd.
-2. Reconcile backend replicas separately from media processors, media serving and
+2. **Delivered:** Reconcile backend replicas separately from media processors, media serving and
    general task workers. Route frontend REST requests only to eligible backend
    replicas; preserve CP-independent routing, dependency readiness, drain behavior
    and fencing of replaced assignments. Keep gateway and task credentials distinct.
-3. Add versioned delegation contracts, bounded dispatch/queues, execution slots,
+3. **Delivered:** Add versioned delegation contracts, bounded dispatch/queues, execution slots,
    deadlines, durable job IDs/attempt leases, cancellation and deduplication.
    Generic task state lives behind a trusted data-plane job API/store. Validate task
    eligibility and results before trusted commit/publication. Define uncertain
    outcomes and handoff from committed application changes without claiming
    exactly-once execution or selecting a broker prematurely.
-4. Introduce trusted Data Access service/adapter and secret-reference boundaries,
+4. **Delivered:** Introduce trusted Data Access service/adapter and secret-reference boundaries,
    preserving single-owner semantics for the file example. Demonstrate media
    quarantine -> bounded processing -> validated derivative publication with
    generic objects. Keep large upload/download/range traffic on an explicit media
    path; the buffered M2 tunnel remains bounded.
-5. Exercise capacity-aware dispatch, per-dependency budgets, overload rejection,
+5. **Delivered:** Exercise capacity-aware dispatch, per-dependency budgets, overload rejection,
    bounded trusted fallback and recovery after replica/worker/CP failure. Preserve
    a working trusted baseline when all helpers disappear. Measure latency, queue
    age and DB connections instead of assuming that more workers solve DB load.
@@ -170,6 +154,21 @@ cannot repeat authoritative effects or publish stale artifacts. Trusted-data
 recovery preserves acknowledged writes and role boundaries. These generic tests
 prepare integration; they do not assert that the existing Java app already
 supports delegation or frontend/media compatibility.
+
+Validation: the 61-test Kof policy/transport suite and extracted-runtime process acceptance
+cover role/version rejection, owner competition, durable grants/desired state,
+CP/data restarts, replica spare replacement/drain, task interruption/renewal,
+stale/duplicate/invalid results, cancellation, media quarantine/publication/ranges,
+changed inputs, store corruption/locking and bounded overload. Fixture REST latency
+percentiles and queue-age/count metrics are observable; JDBC connections are zero.
+
+Scope: one leased controller owner, one gateway, one trusted data-store owner.
+Worker sessions stay local. Replicas keep serving ordinary records when helpers
+are absent; durable jobs wait within capacity rather than recursively delegating.
+Artifact delivery uses the verified packaged worker/common jars; external artifact
+registries, production DB adapters, user identity, independent media origins,
+large-object streaming, HA and community execution remain later work. Rollback
+restores prior version/digest intent and requires compatible installed runtimes.
 
 ## Integration stage — Java backend (after M3, before M4)
 
@@ -205,6 +204,39 @@ Deploy HA control planes and gateways, a three-member etcd cluster, and protecte
 data services. Enforce enrollment, per-node identity, authorization, revocation,
 isolation, and essential metrics; test failure and recovery scenarios.
 
+### Dedicated data nodes and a single database authority
+
+Treat `enois-data` as a dedicated trusted node of the data plane, with its own
+CP-approved identity and membership. M3's administrative `data-service` endpoint
+record is discovery only: the running process does not yet join or heartbeat to
+the CP. Complete that lifecycle in M4; do not infer admission from a running
+listener or a recorded URL.
+
+- [ ] Add data-node-specific administrative approval and a CP-issued node-bound
+  bootstrap credential, authenticated join, service identity/session, liveness,
+  storage readiness, restart/rejoin, drain and revocation. Keep worker, data-node
+  and CP admission scopes distinct; data-node joins do not add etcd members.
+- [ ] Register multiple data nodes in a logical database group. Distinguish
+  eligible primary, standby and read/API-serving roles. Admission and readiness
+  alone must not confer database authority.
+- [ ] Permit one authoritative writer per writable database group. Enforce a
+  monotonic authority epoch at the storage/transaction boundary, including job
+  publication and migrations; stale former primaries must be unable to commit.
+- [ ] Route clients through logical service discovery, with bounded freshness and
+  declared read consistency. Preserve API-only DB access for replicas/workers and
+  keep normal data traffic independent of synchronous CP calls.
+- [ ] Test primary crash/partition, concurrent promotion, returning old owners,
+  standby catch-up, revoked/wrong-role joins and acknowledged-write preservation.
+  Reject writes when safe authority cannot be established; keep automatic
+  promotion disabled for adapters lacking fencing/recovery support.
+
+See [data-node lifecycle and authority](../system/data_plane.md#dedicated-data-nodes-and-database-authority-m4).
+M3's single-owner journal is not a replicated multi-node adapter. Database-native
+replication remains an adapter concern, separate from CP/etcd membership and CP
+controller ownership.
+
+### External execution and service protection
+
 Admit community workers per approved task/media capability only after the
 [execution-design gates](../system/backend_execution.md#sequence-and-acceptance-gates).
 Full replicas with private application/user authority stay trusted and use
@@ -216,8 +248,8 @@ permissions remain separate.
 Separate workload identity from user/data-operation authority. Enforce app,
 tenant, resource and action scope at the trusted data API; joining as a worker
 cannot confer trusted-data placement or database access. Define bounded revocation
-and policy-freshness behavior. Add API replicas only against an authoritative
-store that supports their concurrency, and validate database failover, backups,
+and policy-freshness behavior. Additional data/API nodes must obey the fenced
+single-authority group model above. Validate database failover, backups,
 restore and redacted cross-plane telemetry independently of CP quorum.
 
 Success: an approved contributor can join from outside trusted infrastructure,

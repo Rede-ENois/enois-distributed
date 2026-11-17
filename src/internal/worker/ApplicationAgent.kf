@@ -1,5 +1,8 @@
 package internal.worker
 
+import internal.data_access.ExecutionContext
+import internal.worker.TaskSlot
+import java.lang.Thread
 import internal.worker.WorkerAgent
 import internal.application.AppCodec
 import internal.application.WorkerApplication
@@ -29,17 +32,25 @@ class ApplicationAgent implements Runnable {
         if (Environment.text("WORKER_APPS_ENABLED", "false") != "true" || this.closed.get()) { return }
         var runtime = new WorkerApplication(Environment.text("WORKER_APP_MODE", "example"),
             Environment.text("WORKER_BACKEND_ENDPOINT", ""), Environment.text("EXAMPLE_DATA_ENDPOINT", ""))
+        var context = new ExecutionContext()
+        var tasks = listOf<TaskSlot>()
+        var threads = listOf<Thread>()
+        for (var i = 0; i < 16; i++) {
+            var task = TaskSlot(context, i, Environment.number("WORKER_TASK_DELAY_MS", 0, 0, 60000))
+            var thread = new Thread(task as Runnable)
+            tasks.add(task); threads.add(thread); thread.start()
+        }
         try {
             while (!this.closed.get()) {
                 try {
                     var session = this.agent.currentSession()
                     if (session.length == 0) {
-                        runtime.assign(new Byte[0])
+                        runtime.assign(new Byte[0]); context.assign(new Byte[0])
                     } else {
                         var reply = this.client.unary("enois.application.v1.Applications/GetAssignment",
                             AppCodec.workerRequest(this.nodeId, session), 2000L, mapOf<String, String>())
                         if (reply.ok()) {
-                            runtime.assign(reply.payload)
+                            runtime.assign(reply.payload); context.assign(reply.payload)
                             var assignment = AppCodec.assignment(reply.payload)
                             if (assignment.getRevision().length > 0) {
                                 var ready = runtime.probe()
@@ -48,7 +59,7 @@ class ApplicationAgent implements Runnable {
                                     2000L, mapOf<String, String>())
                             }
                         } else if (reply.code == 5 || reply.code == 10 || reply.code == 16) {
-                            runtime.assign(new Byte[0])
+                            runtime.assign(new Byte[0]); context.assign(new Byte[0])
                         } else {
                             // Retain the signed lease during a transport outage; the gateway
                             // enforces its expiry without consulting the CP.
@@ -60,7 +71,12 @@ class ApplicationAgent implements Runnable {
                 }
                 if (this.stopped.await(1000L, TimeUnit.MILLISECONDS)) { break }
             }
-        } finally { runtime.close() }
+        } finally {
+            context.assign(new Byte[0])
+            for (var task in tasks) { task.close() }
+            for (var thread in threads) { thread.join(3000L) }
+            runtime.close()
+        }
     }
     public void close() {
         if (this.closed.compareAndSet(false, true)) { this.stopped.countDown() }
