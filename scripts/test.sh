@@ -14,3 +14,5 @@ rm -rf target/kof-tests
 test -f target/kof-tests/Default/Main.class
 "$java_cmd" --enable-native-access=ALL-UNNAMED -Djava.util.logging.config.file=tests/logging.properties -cp "target/kof-tests:$classpath:$kof_jar" Default.Main
 "$java_cmd" --enable-native-access=ALL-UNNAMED -cp "$classpath" internal.control.coordinator.ServiceProbe "$PWD/target/enois"
+
+python3 scripts/test-application.py

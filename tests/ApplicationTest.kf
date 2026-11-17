@@ -1,0 +1,50 @@
+import internal.application.DeploymentController
+import internal.application.AppCodec
+import internal.application.ApplicationProbe
+import internal.control.registry.NodeRegistry
+import internal.control.NodeCodec
+import internal.control.testing.NodeProbe
+import kof.time
+
+test "deployment admission requires a live joined worker and fences stale session reports" {
+    var store = NodeProbe.store(60000L)
+    var registry = NodeRegistry(1000, 10000, store, NodeProbe.adminToken())
+    var controller = DeploymentController(registry, NodeProbe.adminToken(), "http://127.0.0.1:50061", ApplicationProbe.keyFile(), 30000L)
+    assert(controller.list(AppCodec.listRequest("wrong")).code == 16)
+    assert(controller.assignment(AppCodec.workerRequest("missing", "missing-session")).code == 5)
+    assert(controller.deploy(AppCodec.deployRequest("wrong", "demo", "1.0.0", "worker-a")).code == 16)
+    assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a")).code == 9)
+    var token = store.issue("worker-a").getToken()
+    var session = NodeCodec.session(registry.register(NodeCodec.register("worker-a", "instance-a", "", token)).payload).getSessionId()
+    var created = controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a"))
+    assert(created.ok())
+    var revision = AppCodec.deployment(created.payload).getRevision()
+    var same = controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a"))
+    assert(AppCodec.deployment(same.payload).getRevision() == revision)
+    assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "other", "1.0.0", "worker-a")).code == 9)
+    assert(controller.deploy(AppCodec.deployRequest(NodeProbe.adminToken(), "demo", "1.0.0", "worker-a,worker-a")).code == 3)
+    assert(controller.assignment(AppCodec.workerRequest("worker-a", "wrong-session")).code == 10)
+    var assigned = controller.assignment(AppCodec.workerRequest("worker-a", session))
+    assert(assigned.ok())
+    assert(AppCodec.assignment(assigned.payload).getRevision() == revision)
+    assert(AppCodec.assignment(assigned.payload).getTunnelToken().length > 0)
+    assert(controller.report(AppCodec.readiness("worker-a", session, "wrong-revision", true, "ready")).code == 10)
+    assert(controller.report(AppCodec.readiness("worker-a", session, revision, true, "ready")).ok())
+    var text = AppCodec.text(controller.list(AppCodec.listRequest(NodeProbe.adminToken())).payload)
+    assert(text.contains("ready: true"))
+    assert(!text.contains("tunnel_token"))
+    assert(!text.contains(session))
+    registry.register(NodeCodec.register("worker-a", "replacement", "", token))
+    assert(controller.report(AppCodec.readiness("worker-a", session, revision, true, "stale")).code == 10)
+    assert(controller.undeploy(AppCodec.undeployRequest("wrong", "demo")).code == 16)
+    assert(controller.undeploy(AppCodec.undeployRequest(NodeProbe.adminToken(), "demo")).ok())
+    assert(AppCodec.text(controller.list(AppCodec.listRequest(NodeProbe.adminToken())).payload).length == 0)
+}
+
+test "tunnel credentials reject tampering expiry excessive lifetime and public key files" {
+    assert(ApplicationProbe.leases())
+}
+
+test "HTTP backend adapter checks versions limits response allocation and deadlines after headers", "integration" {
+    assert(ApplicationProbe.httpLimits())
+}

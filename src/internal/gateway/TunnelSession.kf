@@ -1,0 +1,39 @@
+package internal.gateway
+
+import application.protocol.TunnelLease
+import internal.gateway.GatewayRequest
+import internal.gateway.PollSignal
+import java.util.concurrent.ArrayBlockingQueue
+
+// Mutable fields and queue operations are guarded by GatewayRouter's lock.
+class TunnelSession {
+    public TunnelLease lease
+    public Long lastSelected
+    public Long seenNanos
+    public Long retireUnixMs
+    public Bool ready
+    public Bool retired
+    public Bool polling
+    public Map<String, GatewayRequest> pending
+    public ArrayBlockingQueue<GatewayRequest> queue
+    public PollSignal signal
+    public constructor(TunnelLease lease, Int capacity) {
+        this.lease = lease
+        this.lastSelected = 0L
+        this.seenNanos = 0L
+        this.retireUnixMs = lease.getExpiresUnixMs()
+        this.ready = false
+        this.retired = false
+        this.polling = false
+        this.pending = mapOf<String, GatewayRequest>()
+        this.queue = new ArrayBlockingQueue<GatewayRequest>(capacity)
+        this.signal = new PollSignal()
+    }
+    public void withdraw(Byte[] response) {
+        this.ready = false
+        for (var request in this.pending.values()) { request.result.complete(response) }
+        this.pending.clear()
+        this.queue.clear()
+        this.signal.wake()
+    }
+}

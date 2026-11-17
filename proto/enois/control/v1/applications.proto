@@ -1,0 +1,43 @@
+syntax = "proto3";
+package enois.application.v1;
+option java_package = "application.protocol";
+option java_multiple_files = true;
+
+service Applications {
+  rpc Deploy(DeployRequest) returns (Deployment);
+  rpc List(AdminRequest) returns (Deployments);
+  rpc Undeploy(UndeployRequest) returns (Deployments);
+  rpc GetAssignment(AssignmentRequest) returns (Assignment);
+  rpc Report(ReadinessReport) returns (Assignment);
+}
+message AdminRequest { string admin_token = 1; }
+message DeployRequest { string admin_token = 1; string app_id = 2; string version = 3; repeated string workers = 4; }
+message UndeployRequest { string admin_token = 1; string app_id = 2; }
+message Deployment { string app_id = 1; string version = 2; string revision = 3; repeated Replica replicas = 4; }
+message Replica { string node_id = 1; bool ready = 2; string detail = 3; int64 reported_unix_ms = 4; }
+message Deployments { repeated Deployment deployments = 1; }
+message AssignmentRequest { string node_id = 1; string session_id = 2; }
+message Assignment {
+  string app_id = 1; string version = 2; string revision = 3;
+  string gateway_endpoint = 4; string tunnel_token = 5;
+}
+message ReadinessReport {
+  string node_id = 1; string session_id = 2; string revision = 3;
+  bool ready = 4; string detail = 5;
+}
+// Signed by the CP. The gateway verifies locally; workers never receive the key.
+message TunnelLease {
+  string app_id = 1; string version = 2; string revision = 3;
+  string node_id = 4; string session_id = 5;
+  int64 issued_unix_ms = 6; int64 expires_unix_ms = 7;
+}
+message Header { string name = 1; string value = 2; }
+message HttpRequest { string method = 1; string path = 2; repeated Header headers = 3; bytes body = 4; }
+message HttpResponse { int32 status = 1; repeated Header headers = 2; bytes body = 3; }
+// Unary long polling: acknowledge the previous result and wait for the next task.
+service WorkerTunnel { rpc Exchange(TunnelExchange) returns (TunnelTask); }
+message TunnelExchange {
+  string token = 1; bool ready = 2;
+  string completed_id = 3; HttpResponse response = 4;
+}
+message TunnelTask { string request_id = 1; HttpRequest request = 2; int64 deadline_unix_ms = 3; }

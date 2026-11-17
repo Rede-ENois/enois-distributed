@@ -10,7 +10,7 @@ fi
 
 "${MVN:-mvn}" -B -q compile dependency:build-classpath \
     -Drevision="$enois_version" -Dmdep.includeScope=runtime -Dmdep.outputFile=target/classpath.txt
-rm -rf target/kof target/enois-cp target/enoisctl target/enois-worker
+rm -rf target/kof target/enois-cp target/enoisctl target/enois-worker target/enois-gateway target/enois-example-data
 "${KOF:-kof}" build --target jvm --output target/kof \
     --classpath "target/classes:$(cat target/classpath.txt)"
 test -f target/kof/engine/grpc/GrpcClient.class
@@ -26,7 +26,7 @@ runtime_stage=$(mktemp -d "$PWD/target/.runtime.XXXXXX")
 trap 'rm -rf "$runtime_stage"' EXIT
 mkdir -p "$runtime_stage/bin" "$runtime_stage/lib/deps"
 "$jar_cmd" --create --file "$runtime_stage/lib/common.jar" -C target/classes .
-for app in enois-cp enois-worker enoisctl; do
+for app in enois-cp enois-worker enoisctl enois-gateway enois-example-data; do
     "$jar_cmd" --create --file "$runtime_stage/lib/$app.jar" -C "target/$app" .
     install -m 755 scripts/launcher.sh "$runtime_stage/bin/$app"
 done
@@ -34,7 +34,7 @@ while IFS= read -r dependency || [[ -n "$dependency" ]]; do
     cp "$dependency" "$runtime_stage/lib/deps/"
 done < <(tr ':' '\n' <target/classpath.txt)
 cp "$kof_jar" "$runtime_stage/lib/kof.jar"
-"$jlink_cmd" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.naming.dns \
+"$jlink_cmd" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.naming.dns,jdk.httpserver \
     --strip-debug --no-header-files --no-man-pages --compress=zip-6 --output "$runtime_stage/runtime"
 printf '%s\n' "$enois_version" >"$runtime_stage/VERSION"
 git rev-parse HEAD >"$runtime_stage/COMMIT"

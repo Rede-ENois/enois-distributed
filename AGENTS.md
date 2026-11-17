@@ -29,9 +29,11 @@ probe falsifies one, update this file.
 ## Module and file rules
 
 - Runtime names are `enois-cp` (control-plane node), `enois-worker` (worker node),
-  and `enoisctl` (administration client). Use these names for launchers, app
+  `enoisctl` (administration client), `enois-gateway` (REST ingress/tunnels),
+  and `enois-example-data` (replaceable trusted persistent data example). Use these names for launchers, app
   directories, and build outputs. Environment prefixes are `CP_*` (including
-  the CP destination used by workers/CLI), `WORKER_*`, and `ETCD_*`. The M0
+  the CP destination used by workers/CLI), `WORKER_*`, `GATEWAY_*`, `EXAMPLE_*`,
+  and `ETCD_*`. The M0
   `box` source/wire namespace is legacy bootstrap code, not another node role.
 
 - Shared implementation packages match their paths: registry types use
@@ -43,14 +45,17 @@ probe falsifies one, update this file.
   `internal.control.testing` under `tests/interop/internal/control/testing`.
   Keep the generated protobuf package `control.protocol` and gRPC wire names
   independent from implementation package moves. `src/api`, `src/cmd`, and
-  the `reconciler`, `routing`, gateway, and data-access directories remain
-  reserved for later work.
+  the `reconciler`, `routing`, and data-access directories remain
+  reserved for later work. M2 assignments live in `internal.application`, gateway
+  policy, sessions, queues and lifecycle in `internal.gateway`. Thin gateway
+  HTTP/protobuf/wait helpers live in `src/interop/internal/gateway`; shared
+  HTTP/crypto/example helpers remain in `src/interop/internal/application`.
 - A module is the source root passed to the compiler: recursively collected
   `.kf` files share a module, and it may contain exactly one `main()` (PKG002 otherwise).
   Building a single file compiles the whole containing directory. Library
   packages (`src/engine/grpc`) therefore have no `main()`; only the app entry
   point does.
-- Separate executables live in `apps/enois-cp`, `apps/enoisctl`, and `apps/enois-worker`,
+- Separate executables live in `apps/enois-cp`, `apps/enoisctl`, `apps/enois-worker`, `apps/enois-gateway`, and `apps/enois-example-data`,
   outside the shared `src` root. `scripts/CompileApps.java` compiles each with `src` as a
   dependency source root; each entry point has no package (its own module root)
   and emits `Default.Main` into its own `target/enois-cp`, `target/enoisctl`, or
@@ -202,10 +207,10 @@ probe falsifies one, update this file.
 - `Status.toString()` renders `"NAME: description"` or `"NAME"`; that
   message is what `catch (String e)` sees on the client.
 - Handler lambdas run concurrently on transport threads; never assume
-  ordering between calls. Selection state shared by handler threads and
-  spawned tasks goes through `java.util.concurrent.atomic` (importable from
-  Kof); collections are mutated only during the configuration phase, before
-  the server starts.
+  ordering between calls. Shared runtime state uses atomics or explicit owner
+  locks. The gRPC engine's route/target configuration collections are populated
+  before startup; NodeRegistry and GatewayRouter runtime collections mutate
+  only under their respective locks.
 
 ## Known upstream bugs and workarounds (Kof 0.7.0)
 
@@ -230,3 +235,70 @@ probe falsifies one, update this file.
   "qualified type (`new pkg.Class(...)`) is not resolved by the translator".
   Its output still needs manual fixes for the generic `Object` inference
   rule above; treat translation as a starting point, not a source of truth.
+
+## M2 application path
+
+- `proto/enois/control/v1/applications.proto` uses the stable wire namespace
+  `enois.application.v1` and generated Java package `application.protocol`.
+  RPC is `GetAssignment`, avoiding a protoc service-method/message-name collision.
+- Application desired state and latest readiness reports are deliberately CP-local
+  in M2. Pin workers/deploy commands to one CP; redeploy after restart. Do not
+  claim durable reconciliation, global fencing, arbitrary artifact downloads,
+  production database integration, or M3/M4 HA.
+- Worker applications are opt-in with `WORKER_APPS_ENABLED=true`. Assignment/health
+  polling, heartbeat, and request tunnel have separate owner threads. The bundled
+  backend is version `1.0.0`, independent of platform release version; `http` mode
+  gates an operator backend on loopback `/healthz` and `/version`.
+- Gateway HMAC key bytes stay in private files on CP/gateway only. Workers receive
+  signed scoped expiring tokens. No CP client is used in gateway request routing.
+  The Data Access example owns atomic persistent per-key files independently of etcd;
+  the client supplies shared test-write authorization. This is a trusted-network
+  example with public reads, not production caller/data authorization.
+- Linked Java runtime must include `jdk.httpserver` for gateway and example HTTP
+  listeners. Build/release loops include all five executables.
+- Kof foreign generic constructors/methods need erased arguments: use
+  `new AtomicReference<String>("" as Object)` and `set(value as Object)`;
+  an inferred String constructor emits `NoSuchMethodError`. Nullable retrieval
+  from `Map<String, Byte[]>` needs explicit `as Byte[]` after null checks or
+  Kof emits Object operands and the JVM rejects the method with VerifyError.
+- `scripts/test.sh` runs the 58-test Kof suite, installed-runtime probe, and
+  `scripts/test-application.py` process acceptance. The process script also accepts
+  an extracted runtime path and never configures host services. Keep both README
+  versions, application operations, system design, and milestone status consistent.
+
+## Planned M3 roles and Java integration
+
+- `docs/system/backend_execution.md` and the canonical milestone plan distinguish
+  trusted frontend backend replicas, media processing/serving and task workers.
+  These are proposed roles, not current commands or implemented runtime policy.
+- Sequence: validate M2; implement M3 with generic trusted fixtures; integrate the
+  real Java backend/frontend after M3 and before M4; gate external community work
+  on M4. Keep proposed design separate from implemented runtime and acceptance status.
+- The trusted data plane exclusively owns application DB connections, credentials
+  and transactions. Replicas and workers use scoped Data Access APIs; Java
+  persistence must be adapted before integration, without a temporary direct-DB
+  exception. Durable jobs/outbox and migrations also stay inside this data boundary.
+- Full Java replicas handling private data/user authority must be trusted.
+  Community execution needs explicit versioned tasks and scoped API grants.
+- Keep HTTP/media integration requirements separate from M2's small buffered proxy.
+  Current role fields, task dispatch, media streaming, cookie forwarding and new
+  executable names must not be claimed implemented by documentation alone.
+
+## Gateway implementation boundary
+
+- `GatewayTransport.java` was removed. Gateway application policy is Kof in
+  `src/internal/gateway`: Router, TunnelSession, GatewayRequest and GatewayLimits.
+  HTTP routes, lease acceptance, readiness, round robin, capacity, correlation,
+  deadlines, replacement/withdrawal and cleanup must stay in Kof.
+- `src/interop/internal/gateway` contains only JDK HTTP I/O/callbacks, protobuf
+  construction/validation and byte-valued completion/poll wait helpers. Shared
+  HMAC crypto and HTTP framing remain in `internal.application`. The gateway has
+  no CP, backend or database client; workers forward tasks to their loopback app.
+- See `docs/gateway.md` for the request sequence and policy/interop ownership.
+  `tests/GatewayTest.kf` uses actual Kof HTTP/gRPC listeners and independent clients.
+- Kof 0.7.0 can change a reference's lowering type after `ticket as Object`,
+  producing `java.lang.Object.field` accesses and VerifyError in cleanup paths.
+  `GatewayRequest.queueValue()` isolates boxing for erased Java queue calls;
+  typed cleanup helpers (`finishRequest`, `endPoll`) keep policy easy to inspect.
+  Nullable locals cannot be assigned literal null (SEM048); construct and store
+  a replacement or re-read a nullable map lookup instead.

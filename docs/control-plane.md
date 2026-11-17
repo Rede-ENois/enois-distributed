@@ -21,6 +21,12 @@ download and verify a node-local etcd release unless `ETCD_BIN` is supplied.
 `enoisctl register-cp` approves a CP node; `enoisctl cp-nodes` inspects
 managed membership. Three etcd voters are needed to tolerate one member failure.
 
+For `register-cp`, `CP_ENDPOINT` selects the existing issuer. Its arguments are
+`NEW_NODE_ID NEW_CP_API_URL NEW_ETCD_CLIENT_URL NEW_ETCD_PEER_URL`: all three URLs
+belong to the joining node. Use `enoisctl register-cp --help` for an example, or
+the [registration guide](clusters.md#2-approve-another-cp) for argument mapping and
+conflict recovery.
+
 The no-argument `enois-cp` command and the external-etcd examples below retain the
 standalone M0/M1 lifecycle. Worker credential hashes use `CP_ENROLLMENT_FILE` in
 standalone mode and etcd in managed clusters. Keep the same `CP_ADMIN_TOKEN` on
@@ -101,7 +107,8 @@ CP_ADMIN_TOKEN='<administrator credential, at least 32 characters>' \
 
 The default public port is **50051** and the backend port is **50052**.
 In standalone mode, the balancer forwards the three M0 Box methods, four M1 NodeRegistry
-methods, and administrative Enrollment/RegisterWorker to the local backend. For multiple
+methods, administrative Enrollment/RegisterWorker, and the M2 Applications
+service to the local backend. For multiple
 control-plane processes on one machine, assign different public ports, backend ports, and node IDs.
 Ctrl+C or SIGTERM closes the balancer, backend server, and etcd channel and
 stops the polling loop.
@@ -251,3 +258,18 @@ The test uses temporary data and free local ports, starts `enois-cp`, `enois-wor
 etcd to verify failure and recovery, and checks worker membership, abrupt worker
 shutdown, CP restart/rejoin, and control-plane shutdown. Logs and data remain under `target/etcd-smoke.*` for inspection. The minimal etcd protobuf
 subset records its upstream schema sources in [`kv.proto`](../proto/etcd/kv.proto).
+
+## Assign applications to joined workers
+
+M2 adds `enoisctl deploy APP_ID VERSION WORKER_ID[,WORKER_ID...]`,
+`enoisctl deployments`, and `enoisctl undeploy APP_ID`. Configure
+`CP_GATEWAY_ENDPOINT` and private `CP_GATEWAY_KEY_FILE` before starting the CP;
+`CP_TUNNEL_TTL_MS` optionally controls lease duration. Deployments require the
+administrator credential and workers already Online on this CP. Assignment and
+readiness RPCs require the worker's current live session.
+
+The [application guide](applications.md) covers the generic backend/data example,
+gateway, tokens, configuration, and failure semantics. M2 assignments are in
+memory, not shared/durable in etcd. Reissue deployments after CP restart. Gateway
+HTTP routing does not call the CP synchronously. These settings also work in
+managed mode and are persisted by service setup; key bytes stay in a private file.

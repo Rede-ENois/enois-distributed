@@ -168,8 +168,9 @@ expiry, token replacement, and persisted credential hashes. `scripts/test-etcd.s
 `enois-cp`/`enois-worker`/`enoisctl` processes, an abrupt worker stop, and CP restart against etcd.
 
 Standalone M1 supports one CP; managed clusters add shared enrollment while
-keeping worker sessions local to each CP. There are no assignments, application
-readiness, reverse tunnel, certificate identity, fine-grained authorization, or HA.
+keeping worker sessions local to each CP. M2 adds opt-in application assignments,
+readiness checks, and outbound request tunnels; see the [application guide](applications.md).
+Certificate identity, fine-grained authorization, and HA remain future work.
 Admission requires the worker ID and its bearer token; health remains self-reported. Repeated registrations from different
 processes using one node ID can replace each other. Offline entries are retained
 until CP restart; registry size and inspection payloads are intended for a small
@@ -179,3 +180,30 @@ Inspection endpoints are not access-controlled yet. External contributors requir
 M4's transport identity, authorization, isolation, and
 revocation work. Do not treat session IDs as node credentials or Online as
 permission to route application traffic.
+
+## Serve a backend after joining
+
+Membership-only workers are unchanged. Set `WORKER_APPS_ENABLED=true` to enable
+application assignment polling on an independent thread. An administrator can
+then run `enoisctl deploy APP_ID VERSION WORKER_IDS` on the same CP. The worker
+starts the bundled example backend, or forwards to an operator-installed loopback
+HTTP backend with `WORKER_APP_MODE=http`. Health/version checks gate the request
+tunnel independently of Online membership.
+
+See [application operations](applications.md) for complete CP/gateway/data setup,
+two-worker examples, generic backend requirements, and lease/failure semantics.
+The example backend listens only on loopback. Workers initiate both CP and gateway
+connections; no inbound worker firewall opening is needed. Keep database storage,
+its credentials, the CP administrator credential, and the gateway signing key off
+workers. The client supplies test-write authorization per request.
+
+## Planned replica and task roles
+
+M2's worker can host or forward a generic backend, but it has no separate replica,
+media or delegated-task role yet. The [execution design](system/backend_execution.md)
+plans a trusted frontend REST replica pool and separate media/general task
+workers in M3. Only approved task capacity may later run on community nodes;
+full Java replicas handling private application context remain trusted. Both
+replicas and workers use scoped Data Access APIs, with no DB credentials or direct
+DB access. The real backend is integrated after M3 and before M4 after adapting
+its persistence layer, initially using trusted execution nodes.

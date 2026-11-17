@@ -1,0 +1,145 @@
+package internal.application
+
+import internal.application.AppCodec
+import internal.application.LeaseSigner
+import internal.control
+import internal.control.registry.NodeRegistry
+import internal.security.Tokens
+import engine.grpc.GrpcResponse
+import box.Environment
+import box.Endpoint
+import java.util.concurrent.locks.ReentrantLock
+
+// M2 desired state is local to this CP. M3 adds durable reconciliation.
+class DeploymentController {
+    private NodeRegistry registry
+    private String adminToken
+    private String gateway
+    private LeaseSigner signer
+    private Long ttl
+    private Map<String, Byte[]> deployments
+    private ReentrantLock lock
+
+    public constructor(NodeRegistry registry, String adminToken, String gateway, String keyFile, Long ttl) {
+        this.registry = registry
+        this.adminToken = adminToken
+        this.gateway = gateway
+        this.ttl = ttl
+        if (ttl < 10000L || ttl > 300000L) { throw "APP001: tunnel TTL must be 10000–300000 ms" }
+        if (this.gateway.length > 0) {
+            var endpoint = new Endpoint(this.gateway)
+            this.signer = new LeaseSigner(keyFile)
+        }
+        this.deployments = mapOf<String, Byte[]>()
+        this.lock = new ReentrantLock()
+    }
+
+    public GrpcResponse deploy(Byte[] bytes) {
+        try {
+            var request = AppCodec.deploy(bytes)
+            if (!Tokens.matches(this.adminToken, request.getAdminToken())) { return GrpcResponse(16, "administrator credential required", new Byte[0]) }
+            if (this.gateway.length == 0) { return GrpcResponse(9, "configure CP_GATEWAY_ENDPOINT and CP_GATEWAY_KEY_FILE before deploying", new Byte[0]) }
+            AppCodec.validate(request.getAppId(), request.getVersion())
+            if (request.getWorkersCount() < 1 || request.getWorkersCount() > 32) { return GrpcResponse(3, "deploy to 1–32 distinct registered workers", new Byte[0]) }
+            var seenNodes = setOf<String>()
+            for (var i = 0; i < request.getWorkersCount(); i++) {
+                var node = request.getWorkers(i)
+                validateNodeId(node)
+                if (seenNodes.contains(node)) { return GrpcResponse(3, "duplicate worker in deployment", new Byte[0]) }
+                seenNodes.add(node)
+                if (!this.registry.onlineNode(node)) { return GrpcResponse(9, "worker " + node + " must join this CP before deployment", new Byte[0]) }
+            }
+            this.lock.lock()
+            try {
+                for (var current in this.deployments.values()) {
+                    if (AppCodec.deployment(current).getAppId() != request.getAppId()) {
+                        for (var i = 0; i < request.getWorkersCount(); i++) {
+                            var node = request.getWorkers(i)
+                            if (AppCodec.targets(current, node)) { return GrpcResponse(9, "M2 supports one application per worker; undeploy its existing application first", new Byte[0]) }
+                        }
+                    }
+                }
+                var previous = this.deployments.get(request.getAppId())
+                if (previous != null) {
+                    if (AppCodec.same(previous as Byte[], request)) { return GrpcResponse(0, "", previous as Byte[]) }
+                }
+                var created = AppCodec.create(request)
+                this.deployments.put(request.getAppId(), created)
+                return GrpcResponse(0, "", created)
+            } finally { this.lock.unlock() }
+        } catch (String error) { return GrpcResponse(3, "invalid deployment: use a lowercase app ID, a version, and registered worker IDs", new Byte[0]) }
+    }
+
+    public GrpcResponse list(Byte[] bytes) {
+        try {
+            if (!Tokens.matches(this.adminToken, AppCodec.admin(bytes).getAdminToken())) { return GrpcResponse(16, "administrator credential required", new Byte[0]) }
+        } catch (String error) { return GrpcResponse(3, "invalid list request", new Byte[0]) }
+        this.lock.lock()
+        try { return this.snapshot() } finally { this.lock.unlock() }
+    }
+
+    public GrpcResponse undeploy(Byte[] bytes) {
+        try {
+            var request = AppCodec.undeploy(bytes)
+            if (!Tokens.matches(this.adminToken, request.getAdminToken())) { return GrpcResponse(16, "administrator credential required", new Byte[0]) }
+            AppCodec.validate(request.getAppId(), "1")
+            this.lock.lock()
+            try {
+                this.deployments.remove(request.getAppId())
+                return this.snapshot()
+            } finally { this.lock.unlock() }
+        } catch (String error) { return GrpcResponse(3, "invalid undeploy request", new Byte[0]) }
+    }
+
+    public GrpcResponse assignment(Byte[] bytes) {
+        try {
+            var request = AppCodec.worker(bytes)
+            var authorized = this.registry.authorize(request.getNodeId(), request.getSessionId())
+            if (!authorized.ok()) { return authorized }
+            this.lock.lock()
+            try { return this.forWorker(request.getNodeId(), request.getSessionId()) } finally { this.lock.unlock() }
+        } catch (String error) { return GrpcResponse(3, "invalid assignment request", new Byte[0]) }
+    }
+
+    public GrpcResponse report(Byte[] bytes) {
+        try {
+            var request = AppCodec.report(bytes)
+            var authorized = this.registry.authorize(request.getNodeId(), request.getSessionId())
+            if (!authorized.ok()) { return authorized }
+            validateNodeText(request.getDetail(), 256)
+            this.lock.lock()
+            try {
+                for (var key in this.deployments.keys()) {
+                    var current = this.deployments.get(key)
+                    if (current != null) {
+                        if (AppCodec.targets(current as Byte[], request.getNodeId()) && AppCodec.deployment(current as Byte[]).getRevision() == request.getRevision()) {
+                            this.deployments.put(key, AppCodec.ready(current as Byte[], request))
+                            return this.forWorker(request.getNodeId(), request.getSessionId())
+                        }
+                    }
+                }
+                return GrpcResponse(10, "assignment replaced; fetch the current assignment", new Byte[0])
+            } finally { this.lock.unlock() }
+        } catch (String error) { return GrpcResponse(3, "invalid readiness report", new Byte[0]) }
+    }
+
+    private GrpcResponse forWorker(String node, String session) {
+        for (var current in this.deployments.values()) {
+            if (AppCodec.targets(current, node)) {
+                return GrpcResponse(0, "", AppCodec.assigned(current, this.gateway, this.signer.issue(current, node, session, this.ttl)))
+            }
+        }
+        return GrpcResponse(0, "", new Byte[0])
+    }
+
+    private GrpcResponse snapshot() {
+        var result = AppCodec.listing()
+        for (var current in this.deployments.values()) { result.add(current) }
+        return GrpcResponse(0, "", result.bytes())
+    }
+}
+
+DeploymentController applicationController(NodeRegistry registry, String adminToken) {
+    return DeploymentController(registry, adminToken, Environment.text("CP_GATEWAY_ENDPOINT", ""),
+        Environment.text("CP_GATEWAY_KEY_FILE", ""), Environment.number("CP_TUNNEL_TTL_MS", 300000, 10000, 300000) as Long)
+}

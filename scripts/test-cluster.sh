@@ -127,6 +127,15 @@ test "${#admin_token}" = 43
 test "$(stat -c %a "$test_dir/cp1/admin.token")" = 600
 assert_members 1 0
 
+if ctl "$cp1" register-cp cp-02 "http://127.0.0.1:$cp1" "http://127.0.0.1:$client1" "http://127.0.0.1:$peer1" \
+    >"$test_dir/conflicting-endpoints.log" 2>&1; then exit 1; fi
+rg -q 'RPC failed: 6.*CP API endpoint.*cp-01.*CP_ENDPOINT selects the issuing CP' "$test_dir/conflicting-endpoints.log"
+rg -Fq "Issuing CP (CP_ENDPOINT): http://127.0.0.1:$cp1" "$test_dir/conflicting-endpoints.log"
+rg -Fq "NEW_CP_API_URL:      http://127.0.0.1:$cp1" "$test_dir/conflicting-endpoints.log"
+rg -Fq "NEW_ETCD_CLIENT_URL: http://127.0.0.1:$client1" "$test_dir/conflicting-endpoints.log"
+rg -Fq "NEW_ETCD_PEER_URL:   http://127.0.0.1:$peer1" "$test_dir/conflicting-endpoints.log"
+assert_members 1 0
+
 if CP_ADMIN_TOKEN=not-the-cluster-administrator-credential CP_ENDPOINT="http://127.0.0.1:$cp1" \
     ./scripts/enoisctl register-cp cp-02 "http://127.0.0.1:$cp2" "http://127.0.0.1:$client2" "http://127.0.0.1:$peer2" \
     >"$test_dir/denied-approval.log" 2>&1; then exit 1; fi

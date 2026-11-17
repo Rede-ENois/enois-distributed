@@ -8,6 +8,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 // run/step have one owner thread. close is safe from the process shutdown hook.
 class WorkerAgent {
@@ -15,6 +16,7 @@ class WorkerAgent {
     private String nodeId
     private String instanceId
     private String address
+    private AtomicReference<String> publishedSession
     private String sessionId
     private String token
     private Long timeoutMs
@@ -38,6 +40,7 @@ class WorkerAgent {
         this.nodeId = nodeId
         this.instanceId = UUID.randomUUID().toString()
         this.address = address
+        this.publishedSession = new AtomicReference<String>("" as Object)
         this.sessionId = ""
         this.token = token
         this.timeoutMs = timeoutMs
@@ -78,6 +81,7 @@ class WorkerAgent {
                     throw "invalid registration response"
                 }
                 this.sessionId = session.getSessionId()
+                this.publishedSession.set(this.sessionId as Object)
                 this.intervalMs = interval
                 println("Worker " + this.nodeId + " registered")
                 return 0 // Send the first health report immediately.
@@ -86,7 +90,7 @@ class WorkerAgent {
                 NodeCodec.heartbeat(this.nodeId, this.sessionId, true, "agent running"), this.timeoutMs,
                 mapOf<String, String>())
             if (!reply.ok()) {
-                if (reply.code == 5 || reply.code == 10) { this.sessionId = "" }
+                if (reply.code == 5 || reply.code == 10) { this.sessionId = ""; this.publishedSession.set("" as Object) }
                 throw "heartbeat failed: " + reply.code + " " + reply.description
             }
             this.retryMs = this.retryMinMs
@@ -101,8 +105,11 @@ class WorkerAgent {
         }
     }
 
+    public String currentSession() { return this.publishedSession.get() as String }
+
     void close() {
         if (this.closed.compareAndSet(false, true)) {
+            this.publishedSession.set("" as Object)
             this.stopped.countDown()
             this.client.close()
         }

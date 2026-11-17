@@ -73,19 +73,43 @@ etcd process. Use `systemctl restart` for later service restarts.
 
 ## 2. Approve another CP
 
-On the first CP host, the CLI reads the saved administrator token when you point
-`CP_STATE_DIR` at that node. Point the API destination at an active managed CP:
+There are **two different machines** in this command: the existing CP that
+issues the token, and the new CP you want to add. In this example, `cp-01` is
+already running at `10.0.0.11`; `cp-02` will run at `10.0.0.12`. Replace these
+example IPs with your machines' reachable addresses.
+
+| Setting or argument | Whose address/identity? | Example |
+| --- | --- | --- |
+| `CP_ENDPOINT` | **Existing** CP that issues the token | `http://10.0.0.11:50051` |
+| `CP_STATE_DIR` | Local credential source for the administrator; here, cp-01's saved token | `/srv/enois/cp-01` |
+| `NEW_NODE_ID` | **New** CP's unique node ID | `cp-02` |
+| `NEW_CP_API_URL` | **New** CP's advertised API | `http://10.0.0.12:50051` |
+| `NEW_ETCD_CLIENT_URL` | **New** CP's advertised etcd client listener | `http://10.0.0.12:2379` |
+| `NEW_ETCD_PEER_URL` | **New** CP's advertised etcd peer listener | `http://10.0.0.12:2380` |
+
+On the first CP host, issue the approval using its saved administrator token:
 
 ```sh
-sudo env CP_STATE_DIR=/srv/enois/cp-01 CP_ENDPOINT=http://10.0.0.11:50051 \
+EXISTING_CP_IP=10.0.0.11
+NEW_CP_IP=10.0.0.12
+sudo env CP_STATE_DIR=/srv/enois/cp-01 CP_ENDPOINT="http://${EXISTING_CP_IP}:50051" \
   ./scripts/enoisctl register-cp cp-02 \
-  http://10.0.0.12:50051 http://10.0.0.12:2379 http://10.0.0.12:2380
+  "http://${NEW_CP_IP}:50051" "http://${NEW_CP_IP}:2379" "http://${NEW_CP_IP}:2380"
 ```
 
 The positional URLs are the new node's **CP API**, **etcd client**, and **etcd peer**
 endpoints, in that order. The command returns only the CP join token on stdout.
 Approval records the intended identity and endpoint bindings; it does not add an
 etcd member or change quorum yet. Tokens expire after 24 hours by default.
+
+All three positional URLs describe **cp-02** and must match its later `join`
+configuration. The command contacts **cp-01**, returns a token, and leaves you to
+run `join` on cp-02. Different hosts can use the same standard ports. Multiple
+nodes on one host need free, distinct listener ports.
+
+Running `register-cp` from the new host does not automatically select that host's
+IP. The explicit URLs still decide the registered addresses. `CP_STATE_DIR`
+only selects a local administrator credential; it does not choose the new host.
 
 For a separate administration host, supply the shared secret as `CP_ADMIN_TOKEN`.
 The CLI prefers an explicit token; otherwise it reads the selected node's
@@ -95,6 +119,37 @@ administrator token separate from the node-specific token returned by approval.
 Reissuing approval for the same pending node and endpoints rotates its token
 while preserving the join operation. An already active node cannot be approved
 again, and pending endpoint bindings cannot be changed by retrying approval.
+
+### Understand registration errors
+
+If a new node uses cp-01's API URL, the error identifies the request and owner:
+
+```text
+Cannot register CP 'cp-02': CP API endpoint 'http://10.0.0.11:50051' is already assigned to CP 'cp-01' as CP API.
+```
+
+The CLI also lists the issuing CP and all three new-node URLs you submitted.
+Correct the new-node URLs, keeping `CP_ENDPOINT` pointed at the existing issuer.
+Changing the machine where you run the command does not correct those arguments.
+
+Inspect active nodes **and pending reservations** with the same credential and
+issuer:
+
+```sh
+sudo env CP_STATE_DIR=/srv/enois/cp-01 CP_ENDPOINT=http://10.0.0.11:50051 \
+  ./scripts/enoisctl cp-nodes
+./scripts/enoisctl register-cp --help
+```
+
+A pending node already reserves its URLs. To refresh that node's token, use the
+same node ID and the exact saved URLs; a mismatch error prints the reserved
+tuple. An already active node should be restarted from its saved state. To add
+a different CP, choose its own node ID and reachable listeners. Rejected
+approvals do not change cluster membership.
+
+Detailed ownership errors are returned by the issuing CP, so they require an
+updated CP service. The updated CLI's request summary and `--help` also work
+when an older CP returns only its generic conflict message.
 
 ## 3. Join from the new machine
 
@@ -159,6 +214,8 @@ See the [worker guide](workers.md). Worker sessions and heartbeat reports are
 still local to the CP serving that agent: pin each worker to one CP endpoint and
 inspect it there. Global worker-session ownership and transparent worker failover
 are subsequent work; a cluster of managed CPs does not yet provide those guarantees.
+M2 application assignments are also local to their CP. Pin deployment commands
+and their workers to one CP; see [application operations](applications.md).
 
 ## Restart and recover interrupted operations
 

@@ -1,0 +1,8 @@
+package internal.worker
+import internal.worker.ApplicationAgent
+import java.lang.Runnable
+class ApplicationShutdown implements Runnable {
+    private ApplicationAgent agent
+    public constructor(ApplicationAgent agent) { this.agent = agent }
+    public void run() { this.agent.close() }
+}

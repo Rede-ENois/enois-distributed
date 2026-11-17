@@ -164,6 +164,28 @@ class NodeRegistry {
         }
     }
 
+    // Assignment access requires the current, live runtime session.
+    public GrpcResponse authorize(String nodeId, String sessionId) {
+        this.lock.lock()
+        try {
+            var current = this.nodes.get(nodeId)
+            if (current == null) { return GrpcResponse(5, "register this worker first", new Byte[0]) }
+            if (current.sessionId != sessionId || !this.online(current, System.nanoTime())) {
+                return GrpcResponse(10, "session expired or replaced; register again", new Byte[0])
+            }
+            return GrpcResponse(0, "", new Byte[0])
+        } finally { this.lock.unlock() }
+    }
+
+    public Bool onlineNode(String nodeId) {
+        this.lock.lock()
+        try {
+            var current = this.nodes.get(nodeId)
+            if (current == null) { return false }
+            return this.online(current, System.nanoTime())
+        } finally { this.lock.unlock() }
+    }
+
     private GrpcResponse registered(String sessionId) {
         return GrpcResponse(0, "", NodeCodec.registered(sessionId, this.intervalMs, this.timeoutMs))
     }

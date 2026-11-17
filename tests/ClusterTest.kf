@@ -3,6 +3,9 @@ import internal.control.registry.NodeRegistry
 import internal.control.coordinator.EtcdKV
 import internal.control.coordinator.ProvisioningProbe
 import internal.control.coordinator.ServiceProbe
+import internal.control.coordinator.ClusterApprovalFixture
+import internal.control.coordinator.ClusterCoordinator
+import internal.control.coordinator.ClusterCodec
 import internal.security.EtcdEnrollmentStore
 import internal.security.WorkerCredentials
 import internal.security.Tokens
@@ -10,6 +13,84 @@ import internal.control.NodeCodec
 import internal.control.testing.NodeProbe
 import engine.grpc
 import engine.grpc.GrpcResponse
+
+test "CP approval explains which existing node owns a reused endpoint", "integration" {
+    var fixture = ClusterApprovalFixture.start(5)
+    var client = grpcPlaintext("127.0.0.1", fixture.port())
+    try {
+        var coordinator = ClusterCoordinator(EtcdKV(client, 1000L, "1"), fixture.adminToken(), 60000L, "approval-test", "1")
+        var reply = coordinator.approve(ClusterCodec.approveRequest("cp-02", "http://172.16.3.55:50051",
+            "http://172.16.3.55:2379", "http://172.16.3.55:2380", fixture.adminToken()))
+        assert(reply.code == 6)
+        assert(reply.description.contains("CP 'cp-02'"))
+        assert(reply.description.contains("CP API endpoint 'http://172.16.3.55:50051'"))
+        assert(reply.description.contains("CP 'cp-01' as CP API"))
+        assert(reply.description.contains("CP_ENDPOINT selects the issuing CP"))
+        assert(!reply.description.contains(fixture.adminToken()))
+        assert(fixture.writes() == 0, "a rejected approval does not change cluster state")
+    } finally { client.close(); fixture.close() }
+}
+
+test "different CP hosts can reuse standard ports and pending approval can rotate through another coordinator", "integration" {
+    var fixture = ClusterApprovalFixture.start(5)
+    var first = grpcPlaintext("127.0.0.1", fixture.port())
+    var second = grpcPlaintext("127.0.0.1", fixture.port())
+    try {
+        var issuer = ClusterCoordinator(EtcdKV(first, 1000L, "1"), fixture.adminToken(), 60000L, "approval-test", "1")
+        var other = ClusterCoordinator(EtcdKV(second, 1000L, "1"), fixture.adminToken(), 60000L, "approval-test", "1")
+        var request = ClusterCodec.approveRequest("cp-02", "http://172.16.3.56:50051",
+            "http://172.16.3.56:2379", "http://172.16.3.56:2380", fixture.adminToken())
+        var issued = issuer.approve(request)
+        assert(issued.ok(), "standard ports on another host must not conflict")
+        var replacement = other.approve(request)
+        assert(replacement.ok(), "the same pending node can refresh approval through another coordinator")
+        assert(ClusterCodec.issuedToken(issued.payload) != ClusterCodec.issuedToken(replacement.payload))
+        assert(fixture.nodes() == 2)
+        assert(fixture.writes() == 2)
+    } finally { first.close(); second.close(); fixture.close() }
+}
+
+test "pending CP reservations reject endpoint collisions across all service roles", "integration" {
+    var fixture = ClusterApprovalFixture.start(1)
+    var client = grpcPlaintext("127.0.0.1", fixture.port())
+    try {
+        var coordinator = ClusterCoordinator(EtcdKV(client, 1000L, "1"), fixture.adminToken(), 60000L, "approval-test", "1")
+        for (var endpoint in listOf<String>("http://172.16.3.55:50051", "http://172.16.3.55:2379", "http://172.16.3.55:2380")) {
+            var cp = coordinator.approve(ClusterCodec.approveRequest("cp-02", endpoint,
+                "http://172.16.3.56:2379", "http://172.16.3.56:2380", fixture.adminToken()))
+            assert(cp.code == 6 && cp.description.contains("CP API endpoint") && cp.description.contains("CP 'cp-01'"))
+            var kv = coordinator.approve(ClusterCodec.approveRequest("cp-02", "http://172.16.3.56:50051",
+                endpoint, "http://172.16.3.56:2380", fixture.adminToken()))
+            assert(kv.code == 6 && kv.description.contains("etcd client endpoint") && kv.description.contains("CP 'cp-01'"))
+            var peer = coordinator.approve(ClusterCodec.approveRequest("cp-02", "http://172.16.3.56:50051",
+                "http://172.16.3.56:2379", endpoint, fixture.adminToken()))
+            assert(peer.code == 6 && peer.description.contains("etcd peer endpoint") && peer.description.contains("CP 'cp-01'"))
+        }
+        assert(fixture.writes() == 0)
+    } finally { client.close(); fixture.close() }
+}
+
+test "changed pending approval reports the existing reserved endpoint tuple", "integration" {
+    var fixture = ClusterApprovalFixture.start(5)
+    var client = grpcPlaintext("127.0.0.1", fixture.port())
+    try {
+        var coordinator = ClusterCoordinator(EtcdKV(client, 1000L, "1"), fixture.adminToken(), 60000L, "approval-test", "1")
+        var issued = coordinator.approve(ClusterCodec.approveRequest("cp-02", "http://172.16.3.56:50051",
+            "http://172.16.3.56:2379", "http://172.16.3.56:2380", fixture.adminToken()))
+        assert(issued.ok())
+        var rejected = coordinator.approve(ClusterCodec.approveRequest("cp-02", "http://172.16.3.57:50051",
+            "http://172.16.3.57:2379", "http://172.16.3.57:2380", fixture.adminToken()))
+        assert(rejected.code == 6)
+        assert(rejected.description.contains("CP 'cp-02' already has a pending approval"))
+        assert(rejected.description.contains("CP API 'http://172.16.3.56:50051'"))
+        assert(rejected.description.contains("etcd client 'http://172.16.3.56:2379'"))
+        assert(rejected.description.contains("etcd peer 'http://172.16.3.56:2380'"))
+        assert(rejected.description.contains("Reuse these exact URLs"))
+        assert(!rejected.description.contains(fixture.adminToken()))
+        assert(!rejected.description.contains(ClusterCodec.issuedToken(issued.payload)))
+        assert(fixture.writes() == 1, "explaining a rejected update must preserve its pending approval")
+    } finally { client.close(); fixture.close() }
+}
 
 test "system service installation enables boot, waits for readiness, and reuses active nodes", "integration" {
     ServiceProbe.installation()

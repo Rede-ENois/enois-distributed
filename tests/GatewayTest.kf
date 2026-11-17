@@ -1,0 +1,86 @@
+import internal.gateway.Gateway
+import internal.gateway.GatewayLimits
+import internal.gateway.GatewayProbe
+import internal.application.ApplicationProbe
+
+// Exercise actual Kof gateway policy using independent HTTP and gRPC clients.
+test "Kof gateway routes two outbound tunnels preserves HTTP frames and owns route metadata", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(2000, 1500, 50, 8, 4, 8))
+    gateway.start()
+    var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
+    try { assert(probe.routing()) } finally { probe.close(); gateway.close() }
+}
+
+test "gateway bounds global admission per worker capacity and registry and releases slots", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(3000, 1500, 50, 2, 1, 2))
+    gateway.start()
+    var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
+    try { assert(probe.capacity()) } finally { probe.close(); gateway.close() }
+}
+
+test "gateway replacement fences stale completions and preserves request correlation", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(2000, 1500, 50, 4, 2, 4))
+    gateway.start()
+    var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
+    try { assert(probe.fencing()) } finally { probe.close(); gateway.close() }
+}
+
+test "gateway validates responses enforces deadlines and never replays timed out work", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(700, 1500, 50, 4, 2, 4))
+    gateway.start()
+    var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
+    try { assert(probe.deadlineAndValidation()) } finally { probe.close(); gateway.close() }
+}
+
+test "gateway permits withdrawal during a poll and rejects concurrent ready polls", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(2000, 1500, 500, 4, 2, 4))
+    gateway.start()
+    var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
+    try { assert(probe.withdrawal()) } finally { probe.close(); gateway.close() }
+}
+
+test "gateway excludes idle and expired tunnel credentials", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(1000, 200, 25, 4, 2, 4))
+    gateway.start()
+    var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
+    try { assert(probe.idleAndExpiry()) } finally { probe.close(); gateway.close() }
+}
+
+test "gateway shutdown wakes in flight requests and polls and rejects restart", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(5000, 2000, 1500, 4, 2, 4))
+    gateway.start()
+    var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
+    try {
+        probe.beginShutdown()
+        gateway.close()
+        assert(probe.shutdownFinished())
+        var rejected = false
+        try { gateway.start() } catch (String error) { rejected = error.startsWith("GATEWAY002:") }
+        assert(rejected)
+    } finally { gateway.close(); probe.close() }
+}
+
+Bool gatewayCheckedStartFails(Gateway candidate, Bool tunnelConflict, Int freedPort) {
+    return GatewayProbe.startupFailure(candidate as Object, tunnelConflict, freedPort)
+}
+
+test "gateway startup rolls back its HTTP listener on checked tunnel bind failures", "integration" {
+    var key = ApplicationProbe.keyFile()
+    var owner = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(1000, 1000, 50, 4, 2, 4))
+    owner.start()
+    var freeHTTP = GatewayProbe.freePort()
+    var freeTunnel = GatewayProbe.freePort()
+    var candidate = Gateway("127.0.0.1", freeHTTP, owner.tunnelPort(), key, GatewayLimits(1000, 1000, 50, 4, 2, 4))
+    var other = Gateway("127.0.0.1", owner.port(), freeTunnel, key, GatewayLimits(1000, 1000, 50, 4, 2, 4))
+    try {
+        assert(gatewayCheckedStartFails(candidate, true, freeHTTP))
+        assert(gatewayCheckedStartFails(other, false, freeTunnel))
+    } finally { candidate.close(); other.close(); owner.close() }
+}

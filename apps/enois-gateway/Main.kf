@@ -1,0 +1,23 @@
+import box.Environment
+import internal.gateway
+import internal.gateway.Gateway
+import internal.gateway.GatewayShutdown
+import java.lang.Runtime
+import java.lang.Thread
+import java.lang.Runnable
+
+main(args: String[]) {
+    if (args.length == 1 && args[0] == "--help") {
+        println("Usage: enois-gateway (GATEWAY_KEY_FILE required; GATEWAY_HTTP_PORT=8080, GATEWAY_TUNNEL_PORT=50061)")
+        return
+    }
+    if (args.length != 0) { throw "APP001: use enois-gateway --help" }
+    var gateway = Gateway(Environment.text("GATEWAY_HTTP_HOST", "0.0.0.0"),
+        Environment.number("GATEWAY_HTTP_PORT", 8080, 0, 65535),
+        Environment.number("GATEWAY_TUNNEL_PORT", 50061, 0, 65535),
+        Environment.text("GATEWAY_KEY_FILE", ""), gatewayLimits())
+    try {
+        Runtime.getRuntime().addShutdownHook(new Thread(GatewayShutdown(gateway) as Runnable))
+        gateway.run()
+    } finally { gateway.close() }
+}

@@ -36,8 +36,13 @@ described in the [cluster guide](clusters.md) when other hosts must reach the CP
 Setup generates the shared token and downloads/verifies etcd unless `ETCD_BIN`
 is supplied. Non-root invocation fails before node setup and requests `sudo`.
 
-To join another CP, issue its scoped token separately with `register-cp`. On the
-joining host, preserve the shared and scoped credentials through sudo:
+To join another CP, issue its scoped token separately with `register-cp`.
+
+During approval, `CP_ENDPOINT` points to the **existing** CP; all three positional
+URLs point to the **new** CP. The [registration address table](clusters.md#2-approve-another-cp)
+shows each argument. Use those same new-node URLs in `join` below.
+
+On the joining host, preserve the shared and scoped credentials through sudo:
 
 ```sh
 export CP_ADMIN_TOKEN='<shared administrator token>'
@@ -97,7 +102,11 @@ For an expired pending token or configuration correction, stop the unit, reissue
 the same approval if needed, then rerun the original `init` or `join` with the
 same state directory and corrected settings. Boot retries use saved credentials;
 they do not invent replacement tokens or clusters. Operational settings and an
-explicit `ETCD_BIN` are retained when omitted on a repeat setup.
+explicit `ETCD_BIN` are retained when omitted on a repeat setup. M2 settings
+`CP_GATEWAY_ENDPOINT`, `CP_GATEWAY_KEY_FILE`, and optional `CP_TUNNEL_TTL_MS`
+are also retained; only the private key path is saved, never its contents.
+Use an absolute protected key path such as `/etc/enois/gateway.key` and stop the
+unit before changing these settings. See [application operations](applications.md).
 
 For an application upgrade, stop the unit and rerun its original setup command
 from the new release, selecting the existing state directory. This installs a

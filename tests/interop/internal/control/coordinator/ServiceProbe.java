@@ -25,6 +25,13 @@ public final class ServiceProbe {
     }
     public static void installation() throws Exception {
         try (var fixture = new Fixture()) {
+            Path key = fixture.root.resolve("gateway.key");
+            String gatewaySecret = Tokens.generate();
+            Files.writeString(key, gatewaySecret);
+            Files.setPosixFilePermissions(key, PosixFilePermissions.fromString("rw-------"));
+            fixture.settings.put("CP_GATEWAY_ENDPOINT", "http://127.0.0.1:50061");
+            fixture.settings.put("CP_GATEWAY_KEY_FILE", key.toString());
+            fixture.settings.put("CP_TUNNEL_TTL_MS", "30000");
             fixture.service.configure("init", fixture.settings, fixture.source);
             String text = Files.readString(fixture.unit());
             require(text.contains("Type=notify") && text.contains("Restart=always") && text.contains("KillMode=mixed"), "missing lifecycle supervision");
@@ -37,6 +44,9 @@ public final class ServiceProbe {
             require(!text.contains(secret) && !Files.readString(fixture.environment()).contains(secret), "secret exposed in service configuration");
             var saved = SystemService.readEnvironment(fixture.environment());
             require(saved.get("CP_STATE_DIR").equals(fixture.state.toString()), "environment escaping changed state path");
+            require(saved.get("CP_GATEWAY_KEY_FILE").equals(key.toString()) && saved.get("CP_GATEWAY_ENDPOINT").equals("http://127.0.0.1:50061")
+                && saved.get("CP_TUNNEL_TTL_MS").equals("30000"), "application settings were not persisted");
+            require(!Files.readString(fixture.environment()).contains(gatewaySecret), "gateway key contents leaked into environment");
             require(fixture.manager.enabled && fixture.manager.active && fixture.manager.starts == 1, "service not enabled and started");
             verifyUnit(fixture.unit());
             byte[] before = Files.readAllBytes(fixture.unit());
@@ -45,8 +55,12 @@ public final class ServiceProbe {
             var conflict = new HashMap<>(fixture.settings);
             conflict.put("ETCD_PEER_ENDPOINT", "http://127.0.0.1:1");
             expectFailure(() -> fixture.service.configure("init", conflict, fixture.source), "conflicts");
+            var changedApplication = new HashMap<>(fixture.settings);
+            changedApplication.put("CP_GATEWAY_ENDPOINT", "http://127.0.0.1:50062");
+            expectFailure(() -> fixture.service.configure("init", changedApplication, fixture.source), "stop the service");
             fixture.manager.active = false;
             fixture.service.configure("init", Map.of("CP_STATE_DIR", fixture.state.toString()), fixture.source);
+            require(SystemService.readEnvironment(fixture.environment()).get("CP_GATEWAY_KEY_FILE").equals(key.toString()), "restart lost application configuration");
             require(fixture.manager.starts == 2, "saved configuration did not resume without exported credentials or ETCD_BIN");
             require(Files.readString(fixture.state.resolve("admin.token")).trim().equals(secret), "resume rotated administrator credential");
         }

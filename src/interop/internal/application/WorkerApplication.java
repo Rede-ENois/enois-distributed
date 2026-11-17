@@ -1,0 +1,112 @@
+package internal.application;
+
+import application.protocol.*;
+import box.Endpoint;
+import engine.grpc.RawGrpc;
+import io.grpc.*;
+import io.grpc.stub.ClientCalls;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+/** Owns a loopback example backend (or an operator backend) and an outbound tunnel. */
+public final class WorkerApplication implements AutoCloseable {
+    private final String mode, configuredBackend, dataEndpoint;
+    private final HttpClient http = HttpFrames.client();
+    private final AtomicReference<Assignment> current = new AtomicReference<>(Assignment.getDefaultInstance());
+    private final AtomicBoolean ready = new AtomicBoolean();
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private ExampleBackend example;
+    private URI backend;
+    private ManagedChannel channel;
+    private Thread tunnel;
+    private volatile String detail = "unassigned";
+    public WorkerApplication(String mode, String configuredBackend, String dataEndpoint) {
+        validateConfiguration(mode, configuredBackend, dataEndpoint);
+        this.mode = mode; this.configuredBackend = configuredBackend; this.dataEndpoint = dataEndpoint;
+    }
+    public static void validateConfiguration(String mode, String configuredBackend, String dataEndpoint) {
+        if (!mode.equals("example") && !mode.equals("http")) throw new IllegalArgumentException("APP001: WORKER_APP_MODE must be example or http");
+        if (mode.equals("example")) HttpFrames.base(dataEndpoint);
+        if (mode.equals("http")) {
+            var endpoint = new Endpoint(configuredBackend);
+            if (!endpoint.host().equals("127.0.0.1") && !endpoint.host().equals("localhost") && !endpoint.host().equals("[::1]"))
+                throw new IllegalArgumentException("APP001: WORKER_BACKEND_ENDPOINT must be loopback");
+        }
+    }
+    // Single owner: the assignment loop. Tunnel reads only immutable/atomic values.
+    public void assign(byte[] bytes) {
+        Assignment next = AppCodec.assignment(bytes);
+        Assignment old = current.get();
+        if (closed.get()) return;
+        if (next.getRevision().equals(old.getRevision()) && next.getGatewayEndpoint().equals(old.getGatewayEndpoint())) {
+            current.set(next); return;
+        }
+        stopAssignment();
+        if (next.getRevision().isEmpty()) return;
+        try {
+            AppCodec.validate(next.getAppId(), next.getVersion());
+            if (mode.equals("example")) {
+                if (!next.getVersion().equals(ExampleBackend.VERSION)) throw new IllegalArgumentException("unsupported example version; use 1.0.0");
+                example = new ExampleBackend(next.getAppId(), dataEndpoint);
+                backend = HttpFrames.base(example.endpoint());
+            } else backend = HttpFrames.base(configuredBackend);
+            var endpoint = new Endpoint(next.getGatewayEndpoint());
+            ChannelCredentials credentials = endpoint.tls() ? TlsChannelCredentials.create() : InsecureChannelCredentials.create();
+            channel = Grpc.newChannelBuilderForAddress(endpoint.host(), endpoint.port(), credentials).maxInboundMessageSize(2*HttpFrames.MAX_BODY).build();
+            current.set(next);
+            tunnel = Thread.ofPlatform().name("enois-application-tunnel").start(this::tunnelLoop);
+            detail = "awaiting backend health and version";
+        } catch (RuntimeException e) { stopAssignment(); detail = e.getMessage() != null && e.getMessage().startsWith("unsupported") ? e.getMessage() : "backend configuration failed; check local application settings"; }
+    }
+    public boolean probe() {
+        boolean result = backend != null && HttpFrames.ready(http, backend, current.get().getVersion());
+        ready.set(result);
+        if (!current.get().getRevision().isEmpty()) detail = result ? "backend ready" : "backend health/version check failed";
+        return result;
+    }
+    public String detail() { return detail; }
+    private void tunnelLoop() {
+        String completed = ""; HttpResponse response = null;
+        while (!closed.get() && !Thread.currentThread().isInterrupted()) {
+            try {
+                Assignment assignment = current.get();
+                var exchange = TunnelExchange.newBuilder().setToken(assignment.getTunnelToken()).setReady(ready.get());
+                if (!completed.isEmpty()) exchange.setCompletedId(completed).setResponse(response);
+                byte[] bytes = ClientCalls.blockingUnaryCall(channel, RawGrpc.unaryMethod("enois.application.v1.WorkerTunnel/Exchange"),
+                    CallOptions.DEFAULT.withDeadlineAfter(2000, TimeUnit.MILLISECONDS), exchange.build().toByteArray());
+                completed = ""; response = null;
+                var task = TunnelTask.parseFrom(bytes);
+                if (!task.getRequestId().isEmpty()) {
+                    completed = task.getRequestId();
+                    response = HttpFrames.forward(http, backend, task.getRequest(), task.getDeadlineUnixMs());
+                } else if (!ready.get()) Thread.sleep(200);
+            } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+            catch (Exception e) {
+                // Lost acknowledgement is safe: the gateway correlates IDs and never replays work.
+                if (Thread.currentThread().isInterrupted()) break;
+                try { Thread.sleep(250); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+            }
+        }
+    }
+    private void stopAssignment() {
+        ready.set(false);
+        if (channel != null) {
+            try {
+                ClientCalls.blockingUnaryCall(channel, RawGrpc.unaryMethod("enois.application.v1.WorkerTunnel/Exchange"),
+                    CallOptions.DEFAULT.withDeadlineAfter(300, TimeUnit.MILLISECONDS),
+                    TunnelExchange.newBuilder().setToken(current.get().getTunnelToken()).setReady(false).build().toByteArray());
+            } catch (RuntimeException ignored) { /* Idle expiry also withdraws disconnected tunnels. */ }
+            channel.shutdownNow();
+        }
+        if (tunnel != null) {
+            tunnel.interrupt();
+            try { tunnel.join(3000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        if (example != null) example.close();
+        channel = null; tunnel = null; example = null; backend = null;
+        current.set(Assignment.getDefaultInstance()); detail = "unassigned";
+    }
+    public void close() { if (closed.compareAndSet(false, true)) { stopAssignment(); http.close(); } }
+}

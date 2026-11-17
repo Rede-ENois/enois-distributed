@@ -1,0 +1,256 @@
+package internal.gateway
+
+import internal.gateway.GatewayHttpHandler
+import internal.gateway.GatewayCodec
+import internal.gateway.GatewayLimits
+import internal.gateway.GatewayRequest
+import internal.gateway.TunnelSession
+import internal.application.AppCodec
+import internal.application.LeaseSigner
+import application.protocol.TunnelExchange
+import application.protocol.TunnelLease
+import java.lang.System
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+
+// Gateway policy: no CP/database/backend client. Workers carry requests over
+// their own outbound polls and forward them to their loopback application.
+class GatewayRouter implements GatewayHttpHandler {
+    private GatewayLimits limits
+    private LeaseSigner signer
+    private ReentrantLock lock
+    private Map<String, TunnelSession> sessions
+    private Semaphore requests
+    private AtomicBoolean closed
+    private Long cursor
+
+    public constructor(String keyFile, GatewayLimits limits) {
+        if (limits.requestMs < 1 || limits.requestMs > 60000 || limits.pollMs < 1 ||
+            limits.liveMs < limits.pollMs || limits.maxRequests < 1 || limits.maxRequests > 1024 ||
+            limits.perWorker < 1 || limits.perWorker > 128 || limits.maxWorkers < 1 || limits.maxWorkers > 1024) {
+            throw "GATEWAY001: invalid request, liveness, poll or capacity limits"
+        }
+        this.limits = limits
+        this.signer = new LeaseSigner(keyFile)
+        this.lock = new ReentrantLock()
+        this.sessions = mapOf<String, TunnelSession>()
+        this.requests = new Semaphore(limits.maxRequests)
+        this.closed = new AtomicBoolean(false)
+        this.cursor = 0L
+    }
+
+    public Bool acquire(String path) {
+        if (this.closed.get()) { return false }
+        if (this.pathOnly(path) == "/healthz") { return true }
+        return this.requests.tryAcquire()
+    }
+    public void release(String path) {
+        if (this.pathOnly(path) != "/healthz") { this.requests.release() }
+    }
+
+    public Byte[] handle(Byte[] bytes) {
+        var request = GatewayCodec.request(bytes)
+        var path = this.pathOnly(request.getPath())
+        if (this.closed.get()) { return GatewayCodec.error(503, "gateway stopping") }
+        if (path == "/healthz") { return GatewayCodec.error(200, "gateway running") }
+        if (!path.startsWith("/apps/")) { return GatewayCodec.error(404, "use /apps/APP_ID/PATH") }
+        var tail = path.substring(6)
+        var slash = tail.indexOf("/")
+        var app = tail
+        var route = "/"
+        if (slash >= 0) { app = tail.substring(0, slash); route = tail.substring(slash) }
+        try { AppCodec.validate(app, "1") } catch (String error) { return GatewayCodec.error(404, "invalid application route") }
+        var method = request.getMethod()
+        if (method != "GET" && method != "HEAD" && method != "POST" && method != "PUT" &&
+            method != "PATCH" && method != "DELETE" && method != "OPTIONS") {
+            return GatewayCodec.error(405, "HTTP method not supported")
+        }
+        if (route.startsWith("//")) { return GatewayCodec.error(400, "invalid application path") }
+        var query = request.getPath().indexOf("?")
+        if (query >= 0) { route = route + request.getPath().substring(query) }
+        var ticket = GatewayRequest(GatewayCodec.routedRequest(request, route), this.limits.requestMs)
+        var selected = this.select(app, ticket)
+        if (selected == null) { return GatewayCodec.error(503, "no ready worker tunnel for application") }
+        // Use this selected session, never a later replacement's pending map.
+        try {
+            var state = ticket.result.await(ticket.deadlineNanos)
+            if (state == 0) {
+                return GatewayCodec.routedResponse(GatewayCodec.error(504, "worker request timed out; outcome may be unknown"), selected.lease)
+            }
+            if (state < 0) { return GatewayCodec.error(503, "gateway request interrupted") }
+            return GatewayCodec.routedResponse(ticket.result.payload(), selected.lease)
+        } finally { this.finishRequest(selected, ticket) }
+    }
+
+    private void finishRequest(TunnelSession session, GatewayRequest ticket) {
+        this.lock.lock()
+        try {
+            session.pending.remove(ticket.id)
+            session.queue.remove(ticket.queueValue())
+            ticket.result.cancel()
+        } finally { this.lock.unlock() }
+    }
+
+    // One lock makes eligibility, capacity reservation and queue admission atomic.
+    private TunnelSession? select(String app, GatewayRequest ticket) {
+        this.lock.lock()
+        try {
+            if (this.closed.get()) { return null }
+            this.prune()
+            var eligible = listOf<TunnelSession>()
+            var now = System.nanoTime()
+            var unix = System.currentTimeMillis()
+            for (var session in this.sessions.values()) {
+                if (session.lease.getAppId() == app && session.ready && !session.retired &&
+                    now - session.seenNanos < (this.limits.liveMs as Long) * 1000000L &&
+                    session.lease.getExpiresUnixMs() > unix && session.pending.size() < this.limits.perWorker) {
+                    eligible.add(session)
+                }
+            }
+            if (eligible.size() == 0) { return null }
+            // Least recently selected within this app gives round robin without
+            // letting requests for another app advance this app's selection.
+            if (this.cursor == 9223372036854775807L) {
+                this.cursor = 0L
+                for (var session in this.sessions.values()) { session.lastSelected = 0L }
+            }
+            var chosen = eligible.get(0)
+            for (var session in eligible) {
+                if (session.lastSelected < chosen.lastSelected) { chosen = session }
+            }
+            this.cursor = this.cursor + 1L
+            chosen.lastSelected = this.cursor
+            chosen.pending.put(ticket.id, ticket)
+            if (!chosen.queue.offer(ticket.queueValue())) { chosen.pending.remove(ticket.id); return null }
+            chosen.signal.wake()
+            return chosen
+        } finally { this.lock.unlock() }
+    }
+
+    public Byte[] exchange(Byte[] bytes) {
+        var message = GatewayCodec.exchange(bytes)
+        var lease = this.signer.verify(message.getToken())
+        if (message.getCompletedId().length > 128 ||
+            (message.getCompletedId().length > 0 && (!message.hasResponse() || !GatewayCodec.validResponse(message.getResponse()))) ||
+            (message.hasResponse() && message.getCompletedId().length == 0)) {
+            throw "GATEWAY_INPUT: invalid completion response"
+        }
+        var session = this.accept(lease, message)
+        if (!message.getReady()) { return new Byte[0] }
+        try {
+            var deadline = System.nanoTime() + (this.limits.pollMs as Long) * 1000000L
+            while (System.nanoTime() < deadline) {
+                this.lock.lock()
+                try {
+                    if (this.closed.get()) { throw "GATEWAY_CLOSED: gateway stopping" }
+                    if (session.retired) { throw "GATEWAY_STALE: tunnel session replaced" }
+                    if (!session.ready || session.lease.getExpiresUnixMs() <= System.currentTimeMillis()) { return new Byte[0] }
+                    var value = session.queue.poll()
+                    if (value != null) {
+                        var ticket = value as GatewayRequest
+                        if (!ticket.result.done() && ticket.deadlineNanos > System.nanoTime()) {
+                            ticket.dispatched = true
+                            return GatewayCodec.task(ticket.id, ticket.request, ticket.deadlineUnixMs)
+                        }
+                        continue
+                    }
+                } finally { this.lock.unlock() }
+                if (!session.signal.await(deadline)) { throw "GATEWAY_CLOSED: tunnel poll interrupted" }
+            }
+            return new Byte[0]
+        } finally { this.endPoll(session) }
+    }
+
+    private void endPoll(TunnelSession session) {
+        this.lock.lock()
+        try { session.polling = false } finally { this.lock.unlock() }
+    }
+
+    private TunnelSession accept(TunnelLease lease, TunnelExchange message) {
+        this.lock.lock()
+        try {
+            if (this.closed.get()) { throw "GATEWAY_CLOSED: gateway stopping" }
+            this.prune()
+            var session = this.sessions.get(lease.getNodeId())
+            var retire = lease.getExpiresUnixMs()
+            if (session != null) {
+                if (session.lease.getSessionId() != lease.getSessionId() || session.lease.getRevision() != lease.getRevision() ||
+                    session.lease.getAppId() != lease.getAppId() || session.lease.getVersion() != lease.getVersion()) {
+                    if (lease.getIssuedUnixMs() <= session.lease.getIssuedUnixMs()) { throw "GATEWAY_STALE: tunnel session replaced" }
+                    if (session.retireUnixMs > retire) { retire = session.retireUnixMs }
+                    session.retired = true
+                    session.withdraw(GatewayCodec.error(502, "worker tunnel replaced; outcome may be unknown"))
+                    var replacement = TunnelSession(lease, this.limits.perWorker)
+                    replacement.retireUnixMs = retire
+                    this.sessions.put(lease.getNodeId(), replacement)
+                    session = replacement
+                }
+            }
+            if (session == null) {
+                if (this.sessions.size() >= this.limits.maxWorkers) { throw "GATEWAY_CAPACITY: worker capacity reached" }
+                var created = TunnelSession(lease, this.limits.perWorker)
+                created.retireUnixMs = retire
+                this.sessions.put(lease.getNodeId(), created)
+                session = created
+            }
+            if (session != null) {
+                if (message.getReady() && session.polling) { throw "GATEWAY_STALE: only one ready poll per worker is allowed" }
+                if (lease.getIssuedUnixMs() > session.lease.getIssuedUnixMs()) { session.lease = lease }
+                if (retire > session.retireUnixMs) { session.retireUnixMs = retire }
+                session.seenNanos = System.nanoTime()
+                // Completion and replacement are serialized: an old in-flight RPC
+                // cannot complete a request after a new session has retired it.
+                if (message.getCompletedId().length > 0) {
+                    var ticket = session.pending.get(message.getCompletedId())
+                    if (ticket != null) {
+                        if (ticket.dispatched && ticket.deadlineNanos > System.nanoTime() && !ticket.result.done()) {
+                            ticket.result.complete(message.getResponse().toByteArray())
+                        }
+                    }
+                }
+                if (!message.getReady()) { session.withdraw(GatewayCodec.error(502, "worker tunnel withdrawn; outcome may be unknown")); return session }
+                session.ready = true
+                session.polling = true
+                return session
+            }
+            throw "GATEWAY_INTERNAL: missing accepted session"
+        } finally { this.lock.unlock() }
+    }
+
+    // Retain replacement fences until every formerly issued credential has expired.
+    private void prune() {
+        var expired = listOf<String>()
+        var now = System.currentTimeMillis()
+        for (var key in this.sessions.keys()) {
+            var session = this.sessions.get(key)
+            if (session != null) {
+                if (session.retireUnixMs <= now) {
+                    session.retired = true
+                    session.withdraw(GatewayCodec.error(502, "worker tunnel expired; outcome may be unknown"))
+                    expired.add(key)
+                }
+            }
+        }
+        for (var key in expired) { this.sessions.remove(key) }
+    }
+
+    private String pathOnly(String path) {
+        var query = path.indexOf("?")
+        if (query >= 0) { return path.substring(0, query) }
+        return path
+    }
+
+    public void close() {
+        if (this.closed.compareAndSet(false, true)) {
+            this.lock.lock()
+            try {
+                for (var session in this.sessions.values()) {
+                    session.retired = true
+                    session.withdraw(GatewayCodec.error(503, "gateway stopping; outcome may be unknown"))
+                }
+                this.sessions.clear()
+            } finally { this.lock.unlock() }
+        }
+    }
+}

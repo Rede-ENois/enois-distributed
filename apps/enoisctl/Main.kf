@@ -1,4 +1,5 @@
 import box
+import internal.application.AppCodec
 import box.Environment
 import box.ProtoCodec
 import internal.control.NodeCodec
@@ -7,8 +8,17 @@ import internal.control.coordinator.AdminCredentials
 import java.lang.System
 
 main(args: String[]) {
+    if (args.length == 1 && args[0] == "--help") {
+        printControlUsage()
+        printCpRegistrationHelp()
+        return
+    }
+    if (args.length == 2 && args[0] == "register-cp" && args[1] == "--help") {
+        printCpRegistrationHelp()
+        return
+    }
     if (args.length < 1) {
-        println("Usage: enoisctl health | nodes | node NODE_ID | configure KEY VALUE | register NODE_ID | register-cp NODE_ID CP_URL ETCD_CLIENT_URL ETCD_PEER_URL | cp-nodes")
+        printControlUsage()
         System.exit(2)
         return
     }
@@ -33,6 +43,18 @@ main(args: String[]) {
         service = "enois.control.v1.Enrollment/"
         method = "RegisterWorker"
         payload = NodeCodec.enroll(args[1], adminToken)
+    } else if (command == "deploy" && args.length == 4) {
+        service = "enois.application.v1.Applications/"
+        method = "Deploy"
+        payload = AppCodec.deployRequest(AdminCredentials.forClient(), args[1], args[2], args[3])
+    } else if (command == "deployments" && args.length == 1) {
+        service = "enois.application.v1.Applications/"
+        method = "List"
+        payload = AppCodec.listRequest(AdminCredentials.forClient())
+    } else if (command == "undeploy" && args.length == 2) {
+        service = "enois.application.v1.Applications/"
+        method = "Undeploy"
+        payload = AppCodec.undeployRequest(AdminCredentials.forClient(), args[1])
     } else if (command == "register-cp" && args.length == 5) {
         var adminToken = AdminCredentials.forClient()
         service = "enois.control.v1.ControlCluster/"
@@ -44,12 +66,13 @@ main(args: String[]) {
         method = "ListControlPlanes"
         payload = ClusterCodec.listRequest(adminToken)
     } else {
-        println("Usage: enoisctl health | nodes | node NODE_ID | configure KEY VALUE | register NODE_ID | register-cp NODE_ID CP_URL ETCD_CLIENT_URL ETCD_PEER_URL | cp-nodes")
+        if (command == "register-cp") { printCpRegistrationHelp() } else { printControlUsage() }
         System.exit(2)
         return
     }
     var timeoutMs = Environment.number("CP_TIMEOUT_MS", 3000, 1, 60000)
-    var client = boxConnection(Environment.text("CP_ENDPOINT", "http://127.0.0.1:50051"),
+    var cpEndpoint = Environment.text("CP_ENDPOINT", "http://127.0.0.1:50051")
+    var client = boxConnection(cpEndpoint,
         Environment.text("CP_CA_PEM", ""))
     var exitCode = 0
     try {
@@ -57,7 +80,20 @@ main(args: String[]) {
             mapOf<String, String>())
         if (!reply.ok()) {
             println("RPC failed: " + reply.code + " " + reply.description)
+            if (command == "register-cp" && reply.code == 6) {
+                println("Issuing CP (CP_ENDPOINT): " + cpEndpoint)
+                println("New node: " + args[1])
+                println("  NEW_CP_API_URL:      " + args[2])
+                println("  NEW_ETCD_CLIENT_URL: " + args[3])
+                println("  NEW_ETCD_PEER_URL:   " + args[4])
+                println("Use the new node's own reachable IP/hostname in these three URLs. Different hosts may use the same ports; nodes on one host need free, distinct ports.")
+                println("Inspect existing nodes and pending reservations: enoisctl cp-nodes (using the same CP_ENDPOINT and administrator credential).")
+            }
             exitCode = 1
+        } else if (command == "deploy") {
+            println(AppCodec.deploymentText(reply.payload))
+        } else if (command == "deployments" || command == "undeploy") {
+            println(AppCodec.text(reply.payload))
         } else if (command == "register-cp") {
             println(ClusterCodec.issuedToken(reply.payload))
         } else if (command == "cp-nodes") {
@@ -81,4 +117,19 @@ main(args: String[]) {
         client.close()
     }
     if (exitCode != 0) { System.exit(exitCode) }
+}
+
+void printControlUsage() {
+    println("Applications: enoisctl deploy APP_ID VERSION WORKER_ID[,WORKER_ID...] | deployments | undeploy APP_ID")
+    println("Usage: enoisctl health | nodes | node NODE_ID | configure KEY VALUE | register NODE_ID | register-cp NEW_NODE_ID NEW_CP_API_URL NEW_ETCD_CLIENT_URL NEW_ETCD_PEER_URL | cp-nodes")
+}
+
+void printCpRegistrationHelp() {
+    println("Usage: enoisctl register-cp NEW_NODE_ID NEW_CP_API_URL NEW_ETCD_CLIENT_URL NEW_ETCD_PEER_URL")
+    println("CP_ENDPOINT: existing CP that issues the join token; it must already be running.")
+    println("NEW_NODE_ID: unique ID of the CP you want to add.")
+    println("The three positional URLs all belong to that NEW node: CP API, etcd client, then etcd peer.")
+    println("Example: issuer 10.0.0.11, new node 10.0.0.12:")
+    println("  CP_ENDPOINT=http://10.0.0.11:50051 enoisctl register-cp cp-02 http://10.0.0.12:50051 http://10.0.0.12:2379 http://10.0.0.12:2380")
+    println("Supply CP_ADMIN_TOKEN or select a local administrator credential with CP_STATE_DIR. Running this command on another host does not change the URLs.")
 }

@@ -1,0 +1,8 @@
+package internal.gateway
+import internal.gateway.Gateway
+import java.lang.Runnable
+class GatewayShutdown implements Runnable {
+    private Gateway gateway
+    public constructor(Gateway gateway) { this.gateway = gateway }
+    public void run() { this.gateway.close() }
+}

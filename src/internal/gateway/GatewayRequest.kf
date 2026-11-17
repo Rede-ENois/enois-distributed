@@ -1,0 +1,24 @@
+package internal.gateway
+
+import internal.gateway.ResponseWait
+import java.lang.System
+import java.util.UUID
+
+// Bookkeeping belongs to GatewayRouter's lock; completion can wake a HTTP owner.
+class GatewayRequest {
+    public String id
+    public Byte[] request
+    public Long deadlineUnixMs
+    public Long deadlineNanos
+    public Bool dispatched
+    public ResponseWait result
+    public Object queueValue() { return this as Object }
+    public constructor(Byte[] request, Int timeoutMs) {
+        this.id = UUID.randomUUID().toString()
+        this.request = request
+        this.deadlineUnixMs = System.currentTimeMillis() + (timeoutMs as Long)
+        this.deadlineNanos = System.nanoTime() + (timeoutMs as Long) * 1000000L
+        this.dispatched = false
+        this.result = new ResponseWait()
+    }
+}

@@ -35,31 +35,105 @@ Build/release delivery is also implemented: a self-contained Linux x86_64 runtim
 executable archives with checksums, and a main-branch GitHub Actions release flow
 with automatic patch versions. See the [release guide](../releases.md).
 
-## M2 — Application execution
+## M2 — Application execution (implemented with generic examples)
 
-- [ ] Versioned backend artifact and trusted-worker installation, initially
-  Docker Compose or equivalent; explicit health, readiness, and version.
-- [ ] Narrow trusted Data Access API backed by PostgreSQL; no database credentials
-  on contributor workers. Test-only authorized writes before broader exposure.
-- [ ] REST gateway and worker-initiated request tunnel; keep request routing
-  independent of synchronous CP lookups.
-- [ ] Two-worker end-to-end reads/writes and consistent persisted data.
-- [ ] Assignment, readiness, and lifecycle protocols as execution is introduced.
+- [x] Versioned bundled backend and worker-owned lifecycle, plus an operator
+  HTTP-backend adapter; explicit health, readiness, and version checks.
+- [x] Trusted narrow Data Access API backed by durable generic key/value storage;
+  database/schema selection stays open. Public reads and authorized test writes;
+  no storage credentials on workers.
+- [x] REST gateway, outbound unary gRPC request tunnels, scoped signed leases,
+  bounded requests/deadlines, and routing independent of synchronous CP calls.
+- [x] Kof gateway policy/session queues and lifecycle, gateway-owned interop
+  package, request-flow documentation and independent HTTP/gRPC fault tests.
+- [x] Two-worker consistent reads/writes, persistence/recovery, CP outage/restart,
+  worker loss, undeploy, and generic backend acceptance tests.
+- [x] Deploy/list/undeploy, per-worker assignments, session-gated readiness reports.
 
-## M3 — Recovery and durable coordination
+See [application operations](../applications.md). M2 uses volatile assignments
+and one CP/gateway/data service; it does not complete M3's recovery controller.
 
-- [ ] Third worker; exclude disconnected or unready workers from routing, with
-  request deadlines, capacity limits, and failover for subsequent requests.
-- [ ] Durable desired state, identity metadata, assignment revisions, coordination
-  leases in etcd; keep high-frequency heartbeats in memory.
-- [ ] Reconcile desired and reported backend versions; drain, update, rollback,
-  restore replicas, and reactivate workers safely.
-- [ ] Test worker partitions, stale sessions, deployment failures, and data recovery.
+The [trusted data-plane proposal](../system/data_plane.md), based on
+[arch.png](../assets/arch.png), records the M2 follow-up design. Its runtime
+changes are assigned to M3–M4 below; M2's example stays generic.
+
+## Before M3 — M2 validation and execution design
+
+- [ ] Preserve a green M2 suite and extracted-release acceptance baseline before
+  starting M3; investigate real failures without treating examples as production
+  Java/frontend/media integration evidence.
+- [x] Record the [backend replica/media/delegation design](../system/backend_execution.md)
+  and the integration stage after M3 and before M4. Runtime roles are not implemented.
+- [ ] Implement any required pre-M3 runtime change only with a concrete failure
+  or agreed compatibility case and its acceptance check.
+
+## M3 — Recovery and delegated execution foundations
+
+- [ ] Persist desired state, administrator-granted roles/trust, capabilities,
+  placement, versions, assignment generations and discovery; recover after CP restart.
+  Keep high-frequency heartbeats in memory and app/task/media payloads outside etcd.
+- [ ] Distinguish trusted backend replicas, media processing, media serving and
+  general task workers. Gateway frontend traffic targets eligible replicas only;
+  task channels/grants are separate from gateway tunnels.
+- [ ] Reconcile roles independently; test two trusted replicas and at least one
+  specialized execution node, membership/readiness, drain and stale assignments.
+- [ ] Versioned task/input/result schemas, app compatibility, eligible trust class,
+  execution slots and worker-initiated task connections via a trusted dispatcher.
+- [ ] Bounded queues/concurrency/dependency budgets, deadlines, limited retry and
+  trusted fallback, overload responses and hysteresis; no recursive offload loops.
+- [ ] Trusted durable job-store interface, job/attempt IDs, leases, cancellation,
+  fencing, deduplicated completion and interrupted-write/publication semantics.
+  Put durable job operations behind data-plane APIs; support atomic data mutation
+  and job intent/outbox inside the data plane.
+- [ ] Trusted Data Access service/adapter and explicit secret-reference/placement
+  boundary; preserve single-owner storage with the generic file adapter. Define
+  API-only persistence bindings for Java integration; replicas/workers never get
+  DB credentials or direct connectivity.
+- [ ] Generic media fixture for quarantine, scoped processing input/output,
+  candidate validation and publication; define dedicated transfer/range semantics
+  separately from the buffered REST/task tunnel.
+- [ ] Artifact/version compatibility and verified delivery; drain/update/rollback
+  and restore role-specific replicas without exposing secrets to task workers.
+- [ ] Fault/load acceptance: replica/worker/CP loss, stale or duplicate results,
+  all-helper loss, acknowledged-write preservation, bounded queues and latency.
+
+## Integration stage — Java backend, after M3 and before M4
+
+- [ ] Inspect the real backend: runtime/framework, REST contract, authentication,
+  cookies/CSRF/CORS, DB/migrations, sessions/local files, scheduled work and media.
+- [ ] Verify required gateway headers, public paths, redirects, uploads/downloads
+  and any streaming/range/WebSocket needs with the real frontend.
+- [ ] Adapt the Java repository/DAO and session/job persistence paths to Data
+  Access APIs. Keep SQL drivers, atomic transactions and DB credentials inside
+  data-plane services; migrations use a controlled data-plane job identity.
+- [ ] Run two trusted backend replicas with shared authoritative state through
+  APIs; verify operation with DB credentials absent and direct DB connectivity
+  denied for both replicas and workers. No temporary direct-DB integration mode.
+- [ ] Integrate one useful task through a backend delegation adapter; trusted
+  workers first, verified outputs and durable write-to-job handoff/deduplication.
+- [ ] Integrate trusted media intake/origin, private/public access and validated
+  artifact publication. Do not copy originals or broad storage grants to workers.
+- [ ] Test post/media/auth flows, replica and worker failure, repeated completion,
+  privacy/deletion changes, load behavior and store/media backup/restore in staging.
 
 ## M4 — External contributors and operations
 
+- [ ] Enable external community execution per task kind/version and data
+  classification after trust/sandbox/egress/result-validation tests; a joined
+  worker cannot become a full replica. Neither replicas nor workers receive DB
+  credentials; protected data operations require scoped API authority.
+- [ ] Separate media processing from serving grants; validate private/unpublished
+  input exclusion, scoped temporary outputs, forged artifacts and public cache eligibility.
+
 - [ ] Single-use bootstrap exchange, per-node mTLS identity, authorization,
   rotation, revocation, scoped data access, isolation, and restricted egress.
+- [ ] Enforce workload identity plus independently validated user/data-operation
+  grants at the trusted API; reject wrong-role, cross-app/tenant and unauthorized operations.
+- [ ] Restrict database networking/accounts to data-plane adapters and controlled
+  data-plane migration jobs; deliver their credentials
+  through a trusted secret provider, and enforce policy-freshness/revocation bounds.
+- [ ] Add concurrent-store support before Data Access replicas; test database
+  failover, acknowledged-write preservation, schema migration, backup and restore.
 - [ ] Extend the engine handler/forwarding boundary to carry authenticated caller
   identity and required request context before enforcing node policy.
 - [ ] Complete CP/gateway HA with shared worker-session ownership/fencing and
@@ -72,5 +146,7 @@ with automatic patch versions. See the [release guide](../releases.md).
 
 ## Deferred optimizations
 
-- [ ] Approved-data local cache with TTL/revision invalidation and authoritative
-  fallback, when application requirements justify it.
+- [ ] Trusted read cache with explicit scope, invalidation and read-after-write
+  semantics; measure benefit before adding another stateful component.
+- [ ] Approved-data worker cache with bounded size, TTL/revision invalidation and
+  authoritative fallback; no sensitive database mirrors or authoritative local writes.

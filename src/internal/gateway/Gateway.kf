@@ -1,0 +1,78 @@
+package internal.gateway
+
+import internal.gateway.GatewayRouter
+import internal.gateway.GatewayLimits
+import internal.gateway.GatewayHttpListener
+import internal.gateway.GatewayHttpHandler
+import engine.grpc
+import engine.grpc.GrpcServer
+import engine.grpc.GrpcResponse
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+
+// Process owner. Policy is Kof GatewayRouter; HTTP and unary gRPC are adapters.
+class Gateway {
+    private GatewayRouter router
+    private GatewayHttpListener http
+    private GrpcServer tunnel
+    private CountDownLatch stopped
+    private AtomicBoolean closed
+    private ReentrantLock lifecycle
+    private Bool started
+
+    public constructor(String host, Int port, Int tunnelPort, String keyFile, GatewayLimits limits) {
+        this.router = GatewayRouter(keyFile, limits)
+        this.tunnel = grpcServerPlaintext(tunnelPort)
+        this.http = new GatewayHttpListener(host, port, this.router as GatewayHttpHandler)
+        this.stopped = new CountDownLatch(1)
+        this.closed = new AtomicBoolean(false)
+        this.lifecycle = new ReentrantLock()
+        this.started = false
+        this.tunnel.handleResponse("enois.application.v1.WorkerTunnel/Exchange", (request: Byte[]) -> this.exchange(request))
+    }
+    public GrpcResponse exchange(Byte[] request) {
+        try { return GrpcResponse(0, "", this.router.exchange(request)) } catch (String error) {
+            if (error.startsWith("APP003:")) { return GrpcResponse(16, "valid CP-issued tunnel credential required", new Byte[0]) }
+            if (error.startsWith("GATEWAY_STALE:")) { return GrpcResponse(10, "tunnel replaced or concurrent ready poll", new Byte[0]) }
+            if (error.startsWith("GATEWAY_CAPACITY:")) { return GrpcResponse(8, "gateway worker capacity reached", new Byte[0]) }
+            if (error.startsWith("GATEWAY_CLOSED:")) { return GrpcResponse(14, "gateway stopping or poll interrupted", new Byte[0]) }
+            if (error.startsWith("GATEWAY_INPUT:")) { return GrpcResponse(3, "invalid tunnel exchange or completion", new Byte[0]) }
+            return GrpcResponse(13, "gateway internal failure", new Byte[0])
+        }
+    }
+    public void start() {
+        this.lifecycle.lock()
+        try {
+            if (this.started || this.closed.get()) { throw "GATEWAY002: gateway has already been started or closed" }
+            var success = false
+            try {
+                this.tunnel.start()
+                this.http.start()
+                this.started = true
+                success = true
+            } finally {
+                // Includes Java checked bind failures, not only RuntimeException.
+                if (!success) { this.close() }
+            }
+        } finally { this.lifecycle.unlock() }
+    }
+    void run() {
+        this.start()
+        println("enois-gateway: HTTP " + this.http.port() + ", worker tunnel " + this.tunnel.port())
+        this.stopped.await()
+    }
+    public Int port() { return this.http.port() }
+    public Int tunnelPort() { return this.tunnel.port() }
+    public void close() {
+        this.lifecycle.lock()
+        try {
+            if (this.closed.compareAndSet(false, true)) {
+                this.router.close()
+                this.stopped.countDown()
+                this.http.close()
+                this.tunnel.close()
+            }
+        } finally { this.lifecycle.unlock() }
+    }
+}

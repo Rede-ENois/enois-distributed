@@ -2,6 +2,7 @@ package box
 
 import box.EtcdService
 import box.ProtoCodec
+import internal.application.DeploymentController
 import internal.control.registry.NodeRegistry
 import internal.control.coordinator.ClusterCoordinator
 import engine.grpc
@@ -66,6 +67,20 @@ class Box {
             this.close()
             throw error
         }
+    }
+
+    void applications(DeploymentController controller) {
+        if (this.started || this.closed.get()) { throw "BOX002: configure applications before starting the CP" }
+        this.api.handleResponse("enois.application.v1.Applications/Deploy", (request: Byte[]) -> controller.deploy(request))
+        this.api.handleResponse("enois.application.v1.Applications/List", (request: Byte[]) -> controller.list(request))
+        this.api.handleResponse("enois.application.v1.Applications/Undeploy", (request: Byte[]) -> controller.undeploy(request))
+        this.api.handleResponse("enois.application.v1.Applications/GetAssignment", (request: Byte[]) -> controller.assignment(request))
+        this.api.handleResponse("enois.application.v1.Applications/Report", (request: Byte[]) -> controller.report(request))
+        this.balancer.route("enois.application.v1.Applications/Deploy")
+        this.balancer.route("enois.application.v1.Applications/List")
+        this.balancer.route("enois.application.v1.Applications/Undeploy")
+        this.balancer.route("enois.application.v1.Applications/GetAssignment")
+        this.balancer.route("enois.application.v1.Applications/Report")
     }
 
     // Managed cluster routes are configured before listeners start.

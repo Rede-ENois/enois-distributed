@@ -8,6 +8,7 @@ import internal.security.Tokens
 import engine.grpc.GrpcResponse
 import box
 import java.lang.System
+import control.protocol.ControlPlaneRecord
 
 // The etcd state revision fences concurrent coordinators. An active-join marker
 // is durable intent, not an expiring lock: an interrupted learner is resumed.
@@ -71,20 +72,24 @@ class ClusterCoordinator {
             var phase = 1
             var memberId = ""
             if (current != null) {
-                if (current.getPhaseValue() == 5) { return GrpcResponse(6, "control-plane node is already active", new Byte[0]) }
+                if (current.getPhaseValue() == 5) { return GrpcResponse(6, "control-plane node '" + nodeId + "' is already active; restart it using its saved state", new Byte[0]) }
                 if (current.getCpEndpoint() != cp || current.getEtcdClientEndpoint() != client || current.getEtcdPeerEndpoint() != peer) {
-                    return GrpcResponse(6, "pending node identity/endpoints are immutable; resume its existing join", new Byte[0])
+                    return GrpcResponse(6, "CP '" + nodeId + "' already has a pending approval with CP API '" + current.getCpEndpoint() +
+                        "', etcd client '" + current.getEtcdClientEndpoint() + "', and etcd peer '" + current.getEtcdPeerEndpoint() +
+                        "'. Reuse these exact URLs to refresh its token and resume its join. Use a different node ID when adding a different CP.", new Byte[0])
                 }
                 phase = current.getPhaseValue()
                 memberId = current.getMemberId()
             }
             for (var index = 0; index < state.getNodesCount(); index++) {
                 var other = state.getNodes(index)
-                if (other.getNodeId() != nodeId &&
-                    (other.getCpEndpoint() == cp || other.getCpEndpoint() == client || other.getCpEndpoint() == peer ||
-                     other.getEtcdClientEndpoint() == cp || other.getEtcdClientEndpoint() == client || other.getEtcdClientEndpoint() == peer ||
-                     other.getEtcdPeerEndpoint() == cp || other.getEtcdPeerEndpoint() == client || other.getEtcdPeerEndpoint() == peer)) {
-                    return GrpcResponse(6, "an endpoint is already assigned to another node", new Byte[0])
+                if (other.getNodeId() != nodeId) {
+                    var role = controlEndpointRole(other, cp)
+                    if (role.length > 0) { return controlEndpointConflict(nodeId, "CP API", cp, other.getNodeId(), role) }
+                    role = controlEndpointRole(other, client)
+                    if (role.length > 0) { return controlEndpointConflict(nodeId, "etcd client", client, other.getNodeId(), role) }
+                    role = controlEndpointRole(other, peer)
+                    if (role.length > 0) { return controlEndpointConflict(nodeId, "etcd peer", peer, other.getNodeId(), role) }
                 }
             }
             if (current == null && EtcdCodec.member(this.kv.members(), peer) != null) {
@@ -206,6 +211,18 @@ Bool validControlToken(String hash, Long expiry, String token) {
     return Tokens.validShape(token) && expiry > System.currentTimeMillis() && hash.length > 0 && Tokens.matchesHash(hash, token)
 }
 GrpcResponse clusterDenied() { return GrpcResponse(16, "valid credential for this control-plane operation required", new Byte[0]) }
+String controlEndpointRole(ControlPlaneRecord node, String endpoint) {
+    if (node.getCpEndpoint() == endpoint) { return "CP API" }
+    if (node.getEtcdClientEndpoint() == endpoint) { return "etcd client" }
+    if (node.getEtcdPeerEndpoint() == endpoint) { return "etcd peer" }
+    return ""
+}
+GrpcResponse controlEndpointConflict(String nodeId, String requestedRole, String endpoint, String ownerId, String ownerRole) {
+    return GrpcResponse(6, "Cannot register CP '" + nodeId + "': " + requestedRole + " endpoint '" + endpoint +
+        "' is already assigned to CP '" + ownerId + "' as " + ownerRole +
+        ". CP_ENDPOINT selects the issuing CP only. NEW_CP_API_URL, NEW_ETCD_CLIENT_URL, and NEW_ETCD_PEER_URL must belong to the NEW node '" + nodeId +
+        "'. Use its own reachable address; different hosts may reuse the standard ports. Inspect registered nodes and pending approvals with enoisctl cp-nodes.", new Byte[0])
+}
 GrpcResponse clusterBusy() { return GrpcResponse(10, "another join or cluster update is in progress; resume pending joins", new Byte[0]) }
 GrpcResponse clusterFailure(String error) {
     if (error.startsWith("NODE001:") || error.startsWith("CLUSTER001:")) { return GrpcResponse(3, "invalid cluster operation request", new Byte[0]) }

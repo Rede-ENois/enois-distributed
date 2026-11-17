@@ -1,0 +1,22 @@
+import box.Environment
+import internal.application.DataService
+import internal.application.DataShutdown
+import java.lang.Runtime
+import java.lang.Thread
+import java.lang.Runnable
+
+main(args: String[]) {
+    if (args.length == 1 && args[0] == "--help") {
+        println("Usage: enois-example-data (EXAMPLE_WRITE_TOKEN_FILE required; EXAMPLE_DATA_DIR=var/example-data, EXAMPLE_APP_ID=demo, EXAMPLE_DATA_PORT=8090)")
+        return
+    }
+    if (args.length != 0) { throw "APP001: use enois-example-data --help" }
+    var service = DataService(Environment.text("EXAMPLE_DATA_HOST", "127.0.0.1"),
+        Environment.number("EXAMPLE_DATA_PORT", 8090, 0, 65535),
+        Environment.text("EXAMPLE_DATA_DIR", "var/example-data"),
+        Environment.text("EXAMPLE_APP_ID", "demo"), Environment.text("EXAMPLE_WRITE_TOKEN_FILE", ""))
+    try {
+        Runtime.getRuntime().addShutdownHook(new Thread(DataShutdown(service) as Runnable))
+        service.run()
+    } finally { service.close() }
+}

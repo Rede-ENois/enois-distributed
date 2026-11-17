@@ -1,0 +1,8 @@
+package internal.application
+import internal.application.DataService
+import java.lang.Runnable
+class DataShutdown implements Runnable {
+    private DataService service
+    public constructor(DataService service) { this.service = service }
+    public void run() { this.service.close() }
+}

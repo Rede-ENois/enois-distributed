@@ -1,0 +1,22 @@
+package internal.application
+import internal.application.ExampleData
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+class DataService {
+    private ExampleData data
+    private CountDownLatch stopped
+    private AtomicBoolean closed
+    public constructor(String host, Int port, String directory, String app, String tokenFile) {
+        this.data = new ExampleData(host, port, directory, app, tokenFile)
+        this.stopped = new CountDownLatch(1)
+        this.closed = new AtomicBoolean(false)
+    }
+    void run() {
+        this.data.start()
+        println("enois-example-data: listening on " + this.data.port())
+        this.stopped.await()
+    }
+    public void close() {
+        if (this.closed.compareAndSet(false, true)) { this.stopped.countDown(); this.data.close() }
+    }
+}

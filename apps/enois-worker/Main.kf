@@ -1,6 +1,9 @@
 import box
 import box.Environment
 import internal.control
+import internal.application.WorkerApplication
+import internal.worker.ApplicationAgent
+import internal.worker.ApplicationShutdown
 import internal.worker.WorkerAgent
 import internal.worker.WorkerShutdown
 import internal.security.Tokens
@@ -18,15 +21,25 @@ main() {
     var timeoutMs = Environment.number("WORKER_TIMEOUT_MS", 2000, 1, 60000)
     var retryMin = Environment.number("WORKER_RETRY_MIN_MS", 250, 100, 60000)
     var retryMax = Environment.number("WORKER_RETRY_MAX_MS", 5000, retryMin, 60000)
+    if (Environment.text("WORKER_APPS_ENABLED", "false") == "true") {
+        WorkerApplication.validateConfiguration(Environment.text("WORKER_APP_MODE", "example"),
+            Environment.text("WORKER_BACKEND_ENDPOINT", ""), Environment.text("EXAMPLE_DATA_ENDPOINT", ""))
+    }
     var client = boxConnection(Environment.text("CP_ENDPOINT", "http://127.0.0.1:50051"),
         Environment.text("CP_CA_PEM", ""))
     try {
         var agent = WorkerAgent(client, nodeId, address, token, timeoutMs as Long, retryMin, retryMax)
+        var applications = ApplicationAgent(agent, client, nodeId)
+        var appThread = new Thread(applications as Runnable)
         try {
+            Runtime.getRuntime().addShutdownHook(new Thread(ApplicationShutdown(applications) as Runnable))
+            appThread.start()
             Runtime.getRuntime().addShutdownHook(new Thread(WorkerShutdown(agent) as Runnable))
             println("enois-worker: starting worker node " + nodeId)
             agent.run()
         } finally {
+            applications.close()
+            appThread.join(6000L)
             agent.close()
         }
     } finally {

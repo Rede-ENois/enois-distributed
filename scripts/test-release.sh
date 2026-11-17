@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 if [[ $# != 1 ]]; then printf 'Usage: scripts/test-release.sh ARCHIVE.tar.gz\n' >&2; exit 2; fi
+source_root=$PWD
 archive=$(readlink -f "$1")
 (cd "$(dirname "$archive")" && sha256sum --check "$(basename "$archive").sha256")
 test_dir=$(mktemp -d "$PWD/target/release-smoke.XXXXXX")
@@ -20,9 +21,12 @@ test -n "$release"
 mkdir -p "$test_dir/path" "$test_dir/home" "$test_dir/work"
 for command in bash basename dirname readlink cat; do ln -s "$(command -v "$command")" "$test_dir/path/$command"; done
 version=$(cat "$release/VERSION")
-for app in enois-cp enois-worker enoisctl; do
+for app in enois-cp enois-worker enoisctl enois-gateway enois-example-data; do
     test "$(env -i PATH="$test_dir/path" "$release/bin/$app" --version)" = "$app $version"
 done
+env -i PATH="$test_dir/path" "$release/bin/enoisctl" register-cp --help >"$test_dir/register-cp-help.log"
+rg -q 'register-cp NEW_NODE_ID NEW_CP_API_URL NEW_ETCD_CLIENT_URL NEW_ETCD_PEER_URL' "$test_dir/register-cp-help.log"
+rg -q 'CP_ENDPOINT: existing CP that issues the join token' "$test_dir/register-cp-help.log"
 if [[ $(id -u) != 0 ]]; then
     for mode in init join; do
         if env -i PATH="$test_dir/path" CP_STATE_DIR="$test_dir/refused-$mode" \
@@ -68,4 +72,6 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 0.2
 done
 rg -q 'status: ONLINE' "$test_dir/worker-state.log"
-printf 'Executable release passed: bundled JVM, isolated PATH, all three apps, enrollment and worker heartbeat. Logs: %s\n' "$test_dir"
+printf 'Executable release passed: bundled JVM, isolated PATH, all five apps, enrollment and worker heartbeat. Logs: %s\n' "$test_dir"
+
+python3 "$source_root/scripts/test-application.py" "$release"

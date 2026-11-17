@@ -1,0 +1,6 @@
+package internal.gateway
+
+record GatewayLimits(Int requestMs, Int liveMs, Int pollMs, Int maxRequests,
+    Int perWorker, Int maxWorkers) { }
+
+GatewayLimits gatewayLimits() { return GatewayLimits(5000, 2500, 500, 128, 8, 1024) }

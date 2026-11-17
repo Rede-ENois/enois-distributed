@@ -41,7 +41,7 @@ Success: `worker-01` appears Online in the registry, becomes Offline within the
 configured timeout after its agent is stopped or partitioned, and rejoins
 automatically when connectivity returns. See the [worker guide](../workers.md).
 
-Validation: 43 integration/unit tests plus the separate-process real-etcd smoke
+Validation: 47 integration/unit tests plus the separate-process real-etcd smoke
 test cover token issuance/rejection/persistence, join, abrupt worker termination,
 expiry, partitions, automatic rejoin,
 and CP restart. Cross-machine operation uses the same public endpoint; the
@@ -50,8 +50,8 @@ repeatable automated checks run on loopback.
 In standalone M1, membership is ephemeral and independent of etcd availability. Restarting
 the CP clears the registry; approved agents with valid tokens repopulate it.
 Token hashes/expiry persist in a CP-local file. Certificate identity, single-use
-bootstrap exchange, full authorization/revocation, deployment assignments, reverse
-tunnels, and full HA remain deferred. Worker sessions remain local to their CP.
+bootstrap exchange, full authorization/revocation and full HA remain deferred beyond M1. M2 below
+adds application assignments and reverse tunnels. Worker sessions remain local to their CP.
 The managed cluster lifecycle below shares enrollment but does not add global
 worker-session ownership.
 
@@ -76,25 +76,128 @@ This delivers a foundation for M3–M4 without claiming the rest of those milest
 See the [cluster operating guide](../clusters.md). Three voters are needed to
 survive one member failure; removal and forced quorum recovery are operator work.
 
-## Milestone 2 — End-to-end application works
+## Milestone 2 — End-to-end application works (implemented)
 
-Deploy one versioned backend on two independent trusted workers. Add a trusted
-Data Access API backed by an authoritative database and one REST gateway with
-worker-initiated request tunnels. Keep request routing independent of synchronous
-CP lookups. Start with public reads and a test-only authorized write path.
+Deploy a versioned backend on two independent trusted workers through one REST
+`enois-gateway`. The backend and database are generic examples for this milestone:
+the bundled backend `1.0.0` uses a trusted Data Access API with durable local
+key/value storage; an operator-provided loopback HTTP backend is also supported.
+Production application/schema/database selection remains open.
 
-Success: the same API hostname serves requests from both workers, and persisted
-application data remains consistent. Database credentials stay on trusted services.
+- [x] Administrator deploy/list/undeploy commands, versioned assignments, current
+  session authorization, and separate backend readiness reports.
+- [x] Owned example backend lifecycle on workers, or an adapter for an already
+  installed HTTP backend with health/version checks; membership remains opt-in compatible.
+- [x] Worker-initiated unary gRPC request tunnels and a REST gateway with offline
+  signed-lease validation, round-robin routing, capacity/body limits, and deadlines.
+- [x] Gateway routing, session/queue ownership, deadlines, admission and lifecycle
+  in Kof, with thin Java HTTP/protobuf/wait adapters; independent HTTP/gRPC tests
+  cover capacity, stale completion, withdrawal, shutdown and listener rollback.
+- [x] Public reads and test-only authorized writes through the same gateway URL;
+  only trusted data services own persistent storage and storage credentials.
+- [x] Separate-process checks for consistent data on two workers, persistence
+  after data restart, CP-independent requests, explicit redeploy after CP restart,
+  worker loss, undeploy, and a replaceable local backend.
 
-## Milestone 3 — The platform self-recovers
+Success: the same API hostname serves requests from both workers, and committed
+application data remains consistent. See the [application guide](../applications.md)
+for a runnable walkthrough and failure semantics.
 
-Add the third worker, routing based on application readiness and membership,
-durable desired state, reconciliation, and replica recovery. Build on M1's
-disconnection detection. Use etcd for coordination and desired state, keeping
-high-frequency worker heartbeats in memory.
+M2 desired state is CP-local and volatile. Existing tunnels survive CP outages
+only until their signed lease expires. Deployments must be reissued after CP
+restart. The generic store is not a production replicated database. Artifact
+registry/downloads, durable reconciliation, global membership routing/fencing,
+and automatic replica recovery remain M3–M4 work.
 
-Success: disconnect any worker and subsequent requests continue through a
-healthy one without manual reconfiguration.
+### Before M3 — Validation and backend execution design
+
+Validate M2 as the regression baseline using the generic backend/store and the
+existing test and packaged-runtime acceptance commands in the
+[application guide](../applications.md#validation). These checks prove the current
+transport path; they do not validate the future Java backend or media behavior.
+Keep runtime changes before M3 limited to failures found by these checks or an
+explicitly tested compatibility requirement. The M3 and integration stages below
+remain planned until their implementation and acceptance gates are delivered.
+
+The [backend execution design](../system/backend_execution.md) now refines the
+[data-plane direction](../system/data_plane.md) around a Java social-network-style
+backend. A small **trusted backend replica** pool answers gateway requests and
+coordinates work delegated to specialized media/general execution nodes. Every
+full replica handling private data or user authority must be trusted. More
+community workers add eligible task capacity; they do not automatically become
+full REST replicas. Roles, task grants and trusted placement remain future work.
+
+The trusted data plane exclusively owns application DB access and credentials.
+Replicas and workers use authorized Data Access APIs, including for durable jobs
+and shared application state. Adapt the Java backend's persistence bindings before
+integration; direct SQL from a replica is not an allowed migration mode. The CP
+and gateway also remain outside the database boundary.
+
+## Milestone 3 — Recovery and delegated execution foundations
+
+Implement this on trusted infrastructure with generic fixtures, preserving M2's
+working path. Add at least a third execution node for specialized/delegation tests;
+use two explicitly trusted backend replicas when testing gateway failover.
+
+1. Persist desired state, role grants, app/version compatibility, placement,
+   assignment generations and service discovery in etcd; keep high-frequency
+   heartbeats in memory. Recover that state after CP restart. Nodes cannot grant
+   themselves trust or roles. Task/media payloads and application records stay
+   outside etcd.
+2. Reconcile backend replicas separately from media processors, media serving and
+   general task workers. Route frontend REST requests only to eligible backend
+   replicas; preserve CP-independent routing, dependency readiness, drain behavior
+   and fencing of replaced assignments. Keep gateway and task credentials distinct.
+3. Add versioned delegation contracts, bounded dispatch/queues, execution slots,
+   deadlines, durable job IDs/attempt leases, cancellation and deduplication.
+   Generic task state lives behind a trusted data-plane job API/store. Validate task
+   eligibility and results before trusted commit/publication. Define uncertain
+   outcomes and handoff from committed application changes without claiming
+   exactly-once execution or selecting a broker prematurely.
+4. Introduce trusted Data Access service/adapter and secret-reference boundaries,
+   preserving single-owner semantics for the file example. Demonstrate media
+   quarantine -> bounded processing -> validated derivative publication with
+   generic objects. Keep large upload/download/range traffic on an explicit media
+   path; the buffered M2 tunnel remains bounded.
+5. Exercise capacity-aware dispatch, per-dependency budgets, overload rejection,
+   bounded trusted fallback and recovery after replica/worker/CP failure. Preserve
+   a working trusted baseline when all helpers disappear. Measure latency, queue
+   age and DB connections instead of assuming that more workers solve DB load.
+
+Success: a lost replica or helper is excluded and recovered without manual
+reconfiguration; CP restart restores desired state. Interrupted/duplicate work
+cannot repeat authoritative effects or publish stale artifacts. Trusted-data
+recovery preserves acknowledged writes and role boundaries. These generic tests
+prepare integration; they do not assert that the existing Java app already
+supports delegation or frontend/media compatibility.
+
+## Integration stage — Java backend (after M3, before M4)
+
+Integrate the real Java backend after the M3 foundations pass and before expanding
+to external community nodes. Inspect its code and dependencies at that stage.
+Preserve the frontend REST contract and initially run on two trusted replicas.
+
+- [ ] Audit framework/runtime, REST/auth/session/CSRF/CORS behavior, DB schema and
+  migrations, local state, scheduled jobs, media paths and required HTTP features.
+- [ ] Validate a bounded gateway contract for required headers/cookies/redirects
+  and external paths; establish a separate media transfer/serving path where needed.
+- [ ] Adapt all integrated Java persistence paths to Data Access APIs. Keep driver
+  calls, transactions, DB credentials and controlled migrations inside the data
+  plane; expose atomic data/job operations instead of replica-side SQL.
+- [ ] Verify replica/worker operation with DB credentials absent and direct DB
+  networking denied. Share state through APIs; prevent duplicate scheduled work
+  and replica-local uploads becoming separate authorities.
+- [ ] Adapt one useful backend operation to the versioned delegation API. Start
+  with trusted test workers, validate results, and persist safe write-to-job handoff.
+- [ ] Validate post/media workflows, privacy/publication, replica loss, duplicated
+  tasks, worker loss, restore procedures and overload with the real frontend.
+
+Success: the existing frontend can use the backend through the gateway, committed
+posts and media remain consistent across trusted replicas, and one explicit task
+can be delegated and recovered without duplicate effects. Replicas/workers have
+no DB credentials or direct DB connectivity, and all integrated persistence paths
+use Data Access APIs. This is a trusted integration gate; M4 remains required
+before untrusted community participation.
 
 ## Milestone 4 — Controlled external contributors
 
@@ -102,5 +205,22 @@ Deploy HA control planes and gateways, a three-member etcd cluster, and protecte
 data services. Enforce enrollment, per-node identity, authorization, revocation,
 isolation, and essential metrics; test failure and recovery scenarios.
 
+Admit community workers per approved task/media capability only after the
+[execution-design gates](../system/backend_execution.md#sequence-and-acceptance-gates).
+Full replicas with private application/user authority stay trusted and use
+scoped Data Access APIs without direct DB access. Validate
+sandboxing, scoped input/output access, forged/stale results, private media
+exclusion and withdrawal of community capacity. Media processing and serving
+permissions remain separate.
+
+Separate workload identity from user/data-operation authority. Enforce app,
+tenant, resource and action scope at the trusted data API; joining as a worker
+cannot confer trusted-data placement or database access. Define bounded revocation
+and policy-freshness behavior. Add API replicas only against an authoritative
+store that supports their concurrency, and validate database failover, backups,
+restore and redacted cross-plane telemetry independently of CP quorum.
+
 Success: an approved contributor can join from outside trusted infrastructure,
-while a revoked or unauthorized node cannot access trusted services.
+while a revoked or unauthorized node cannot access protected data-service
+operations within the declared revocation bound. Public example reads remain a
+separate, intentional policy rather than evidence of authenticated access.

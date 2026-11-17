@@ -16,6 +16,7 @@ public final class SystemService {
             "CP_POLL_INTERVAL_MS", "2000", "ETCD_TIMEOUT_MS", "1000",
             "CP_HEARTBEAT_INTERVAL_MS", "1000", "CP_OFFLINE_TIMEOUT_MS", "5000",
             "CP_JOIN_TIMEOUT_MS", "180000", "CP_TOKEN_TTL_MS", "86400000");
+    private static final Set<String> APPLICATION_SETTINGS = Set.of("CP_GATEWAY_ENDPOINT", "CP_GATEWAY_KEY_FILE", "CP_TUNNEL_TTL_MS");
     private final Path units, configuration, applications;
     private final Manager manager;
     record Result(int code, String output) {}
@@ -61,7 +62,15 @@ public final class SystemService {
                 // symlink that could be retargeted after root installation.
                 settings.put("ETCD_BIN", binary.toString());
             }
-        } catch (IOException error) { throw new IllegalStateException("SERVICE001: cannot verify the external etcd binary", error); }
+            String gatewayKey = settings.get("CP_GATEWAY_KEY_FILE");
+            if (gatewayKey == null && Files.exists(saved)) gatewayKey = readEnvironment(saved).get("CP_GATEWAY_KEY_FILE");
+            if (gatewayKey != null) {
+                Path path = Path.of(gatewayKey).toAbsolutePath().normalize();
+                trustedPath(path);
+                new internal.application.LeaseSigner(path.toString());
+                settings.put("CP_GATEWAY_KEY_FILE", path.toString());
+            }
+        } catch (IOException error) { throw new IllegalStateException("SERVICE001: cannot verify service executable/key paths", error); }
         var service = new SystemService(Path.of("/etc/systemd/system"), Path.of("/etc/enois"),
                 Path.of("/opt/enois"), args -> command("/usr/bin/systemctl", args));
         service.configure(mode, settings, Path.of(home));
@@ -138,7 +147,7 @@ public final class SystemService {
                 if (Files.exists(unitFile) && manager.call("is-active", "--quiet", unit).code() == 0) {
                     LocalNodeConfig.validateSaved(mode, readState(state), requested);
                     if (requested.containsKey("CP_ADMIN_TOKEN")) AdminCredentials.load(state, requested.get("CP_ADMIN_TOKEN"), false);
-                    for (String key : DEFAULTS.keySet()) {
+                    for (String key : java.util.stream.Stream.concat(DEFAULTS.keySet().stream(), APPLICATION_SETTINGS.stream()).toList()) {
                         if (requested.containsKey(key) && !requested.get(key).equals(savedEnvironment.get(key))) {
                             throw new IllegalStateException("SERVICE002: stop the service before changing its runtime configuration");
                         }
@@ -164,6 +173,7 @@ public final class SystemService {
                     installed = installApplication(source, node);
                     var persisted = new TreeMap<String, String>();
                     for (String key : DEFAULTS.keySet()) persisted.put(key, settings.get(key));
+                    for (String key : APPLICATION_SETTINGS) if (settings.containsKey(key)) persisted.put(key, settings.get(key));
                     persisted.put("CP_STATE_DIR", state.toString());
                     persisted.put("CP_NODE_ID", config.nodeId());
                     if (settings.containsKey("ETCD_BIN")) persisted.put("ETCD_BIN", config.etcdBinary());
@@ -272,7 +282,7 @@ public final class SystemService {
             int equals = line.indexOf('=');
             if (equals < 1 || equals + 2 >= line.length() || line.charAt(equals + 1) != '"' || !line.endsWith("\"")) throw new IOException("invalid generated service environment");
             String key = line.substring(0, equals);
-            if (!DEFAULTS.containsKey(key) && !Set.of("CP_STATE_DIR", "CP_NODE_ID", "ETCD_BIN").contains(key)) throw new IOException("unexpected service environment key");
+            if (!DEFAULTS.containsKey(key) && !APPLICATION_SETTINGS.contains(key) && !Set.of("CP_STATE_DIR", "CP_NODE_ID", "ETCD_BIN").contains(key)) throw new IOException("unexpected service environment key");
             String quoted = line.substring(equals + 2, line.length() - 1);
             var value = new StringBuilder();
             for (int index = 0; index < quoted.length(); index++) {

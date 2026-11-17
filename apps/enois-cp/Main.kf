@@ -1,3 +1,4 @@
+import internal.application
 import box
 import box.Box
 import box.BoxShutdown
@@ -68,6 +69,7 @@ main(args: String[]) {
             Environment.text("CP_ETCD_KEY", "/enois/config/message"), timeoutMs as Long)
         var box = Box(etcd, backendPort, publicPort, intervalMs, registry)
         try {
+            box.applications(applicationController(registry, adminToken))
             box.start()
             var hook = new Thread(BoxShutdown(box) as Runnable)
             Runtime.getRuntime().addShutdownHook(hook)
