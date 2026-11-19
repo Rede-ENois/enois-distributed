@@ -13,7 +13,7 @@ archive=kof-0.8.0-linux-x86_64.tar.gz
 curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 \
     "https://github.com/KofLang/Kof4j/releases/download/kof-0.8.0-linux-x86_64/$archive" \
     --output "$archive_dir/$archive"
-printf '%s  %s\n' '9f4677ed0c46fb20660e32010ebc09ffc4523e37480e4b94c5378fcd6dff871d' "$archive_dir/$archive" | sha256sum --check
+printf '%s  %s\n' '6ff42afeeb92e1e017d44d87cc57a6c731d4f7a9c36a800d561837aa0c7f0102' "$archive_dir/$archive" | sha256sum --check
 tar -xzf "$archive_dir/$archive" -C "$install_dir" --strip-components=1 --no-same-owner
 test -x "$install_dir/bin/kof"
 printf 'Installed pinned Kof 0.8.0 in %s\n' "$install_dir"
