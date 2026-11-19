@@ -87,7 +87,7 @@ For a prebuilt application with its own Java runtime, use the
 [executable release guide](docs/releases.md). Updates to `main` publish versioned
 Linux x86_64 archives containing all six executables and their Java runtime.
 
-You need Linux, Bash, the official **Kof 0.7.0 JVM distribution**, **Maven 3.9+**,
+You need Linux, Bash, the official **Kof 0.8.0 JVM distribution**, **Maven 3.9+**,
 and **JDK 21+** for Maven to build from source. Built applications include their own Java runtime.
 OpenSSL, ripgrep (`rg`), and the systemd analysis tools are required for the test suite.
 

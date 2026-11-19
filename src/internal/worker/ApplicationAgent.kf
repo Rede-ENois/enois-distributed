@@ -74,7 +74,8 @@ class ApplicationAgent implements Runnable {
         } finally {
             context.assign(new Byte[0])
             for (var task in tasks) { task.close() }
-            for (var thread in threads) { thread.join(3000L) }
+            // The two-argument overload avoids Kof 0.8.0 confusing join(long) with join(Duration).
+            for (var thread in threads) { thread.join(3000L, 0) }
             runtime.close()
         }
     }

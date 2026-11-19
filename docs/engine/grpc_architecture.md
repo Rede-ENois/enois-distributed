@@ -1,7 +1,7 @@
 # gRPC module architecture
 
-The module separates application policy in Kof from a small Java boundary needed
-by Kof 0.7.0. Both sides use package `engine.grpc`; their source roots and build
+The module separates application policy in Kof from a small Java interop
+boundary. Both sides use package `engine.grpc`; their source roots and build
 outputs differ. The Java code does not own channels, balancing, or application
 validation.
 

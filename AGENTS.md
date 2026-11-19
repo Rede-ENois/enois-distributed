@@ -8,11 +8,14 @@ probe falsifies one, update this file.
 
 ## Toolchain facts needed to compile Kof here
 
-- Kof 0.7.0 distribution: `~/.local/share/kof/kof-0.7.0-linux-x86_64/`
+- Kof 0.8.0 distribution: `~/.local/share/kof/kof-0.8.0-linux-x86_64/`
   (`bin/kof`, `lib/kof.jar`, embedded `jdk/`). `lib/kof.jar` contains JDK 25
   class files (class version 69): any javac or source-launcher run against
   it must use the distribution's embedded `jdk/bin/java`, never the system
   JDK.
+- Use `Thread.join(timeoutMillis, 0)` from Kof. With the one-argument call,
+  Kof 0.8.0 can infer the boolean result of `join(Duration)` but emit the
+  void `join(long)` call, leaving an invalid POP in JVM bytecode.
 - Maven is not on PATH; the scripts expect `MVN=/tmp/apache-maven-3.9.9/bin/mvn`.
 - Build produces `target/kof` (Kof classes), `target/classes` (Java interop)
   and `target/classpath.txt` (build-time dependency paths). It assembles executable

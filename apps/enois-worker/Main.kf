@@ -39,7 +39,8 @@ main() {
             agent.run()
         } finally {
             applications.close()
-            appThread.join(6000L)
+            // Use the unambiguous overload, with zero additional nanoseconds.
+            appThread.join(6000L, 0)
             agent.close()
         }
     } finally {

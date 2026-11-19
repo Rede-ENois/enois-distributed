@@ -93,7 +93,7 @@ Para usar aplicações prontas com seu próprio Java, consulte o
 [guia de releases executáveis](docs/releases.md). Atualizações na `main` publicam
 arquivos versionados para Linux x86_64 com os seis executáveis e seu próprio Java.
 
-Você precisa de Linux, Bash, da distribuição oficial **Kof 0.7.0 para JVM**, de
+Você precisa de Linux, Bash, da distribuição oficial **Kof 0.8.0 para JVM**, de
 **Maven 3.9+** e de **JDK 21+** para compilar o código. As aplicações compiladas
 incluem seu próprio Java. A suíte de testes exige OpenSSL, ripgrep (`rg`) e as ferramentas de análise do systemd.
 

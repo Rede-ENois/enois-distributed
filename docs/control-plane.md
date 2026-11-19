@@ -58,7 +58,7 @@ not executable or node roles. Worker membership uses NodeRegistry.
 
 ## Build
 
-Install Kof 0.7.0, Maven 3.9+, and JDK 21+ for Maven. The launchers use Kof's
+Install Kof 0.8.0, Maven 3.9+, and JDK 21+ for Maven. The launchers use Kof's
 bundled Java runtime after building. Prebuilt Linux x86_64 applications need no
 toolchain; see the [release guide](releases.md). Build from the repository root:
 
@@ -69,7 +69,7 @@ toolchain; see the [release guide](releases.md). Build from the repository root:
 If the tools are outside `PATH`, export their locations first:
 
 ```sh
-export KOF="$HOME/.local/share/kof/kof-0.7.0-linux-x86_64/bin/kof"
+export KOF="$HOME/.local/share/kof/kof-0.8.0-linux-x86_64/bin/kof"
 export MVN=/tmp/apache-maven-3.9.9/bin/mvn
 ./scripts/build.sh
 ```

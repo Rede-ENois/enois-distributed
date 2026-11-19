@@ -8,7 +8,7 @@ the following commands from the `enois-distributed` project root.
 
 | Tool | Project requirement |
 | --- | --- |
-| Kof | Official 0.7.0 JVM distribution, including `bin/kof`, `lib/kof.jar`, and its embedded JDK |
+| Kof | Official 0.8.0 JVM distribution, including `bin/kof`, `lib/kof.jar`, and its embedded JDK |
 | Maven | 3.9 or later; `mvn` on PATH or an executable supplied through `MVN` |
 | JDK for Maven | 21 or later; Java shims target release 21 |
 | JDK for Kof compiler API | Use the distribution's embedded JDK. Its `kof.jar` contains Java 25 class files. |
@@ -117,7 +117,7 @@ MVN=/tmp/apache-maven-3.9.9/bin/mvn ./scripts/test.sh
 
 [test.sh](../../scripts/test.sh) rebuilds the module, generates certificates,
 compiles the Java fixtures, and invokes [CompileTests.java](../../scripts/CompileTests.java)
-through Kof's embedded JDK. This uses the public compiler API because Kof 0.7.0's
+through Kof's embedded JDK. This uses the public compiler API because Kof 0.8.0's
 test command has no external-classpath flag. It then executes the generated test
 runner. `kof check` alone cannot validate bytecode lowering or Java interop.
 
