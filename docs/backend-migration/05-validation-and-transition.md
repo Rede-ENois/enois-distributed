@@ -1,0 +1,131 @@
+# 05 — Validation and transition requirements
+
+Status: future acceptance plan. No application build, runtime integration test,
+load test, deployment, migration, or infrastructure action was executed for this
+documentation task. Existing test suites cited here are starting points whose
+behavior must be rerun and extended during implementation.
+
+## Acceptance evidence
+
+Run implementation verification in isolated staging with the actual Java API,
+MariaDB adapter, gateway, agents and trusted data services. Two trusted Java
+replicas on independent failure domains plus a compatible spare expose failures
+that a single local process cannot. Keep generic M3 regression acceptance green.
+
+| Area | Scenario | Pass condition |
+| --- | --- | --- |
+| Admission | Wrong enrollment token, wrong role/app/version; old legacy API key | No trusted application assignment or gateway/data authority |
+| Identity/session | Agent restart, repeated registration, stale session report, CP restart | New ownership/session works; stale readiness and grants cannot resume service |
+| Artifact identity | Installed Java jar differs while reported version matches | Replica remains ineligible; worker bundle digest alone is insufficient |
+| Context handoff | Grant refresh, loss of agent, IPC peer mismatch, assignment replacement, clock uncertainty | Atomic context replacement; no credential disclosure; expired or withdrawn authority fails closed |
+| Java startup | DB credentials absent, SQL port denied, persistence/Flyway beans unavailable | Supported REST assembly starts; protected operations use Data Access APIs; no schema/migration attempt |
+| Browser auth | Login, refresh rotation, logout, OAuth return, explicit session client | Cookies/headers and redirects survive every hop; sessions work on another replica and invalidation takes effect |
+| Request protection | Cookie writes without CSRF header, disallowed Origin, preflight, spoofed proxy/user headers | Existing rejection behavior preserved; trusted context cannot be forged; credentialed CORS remains correct |
+| Public API | Every supported method/path/query/status/body/error; root/public prefix mapping | Matches captured frontend baseline; unsupported legacy/internal control surfaces are not exposed |
+| Probes | Agent online with Java down, empty fallback 200, wrong JSON version, unavailable data service | Application remains unready; liveness cannot masquerade as dependency readiness |
+| Atomic writes | Interrupt publication before commit, during associated rows/outbox, after commit before reply | All-or-nothing authoritative state; no acknowledged write lost and no missing durable intent |
+| Idempotency | Concurrent same key on A/B; changed body; timeout after commit; retry after restart | One authoritative effect and consistent stored replay/conflict behavior |
+| Mutable permissions | Revoke membership/session, change visibility or delete media during a write/job | Authoritative commit/publication rechecks current state; stale approval cannot publish |
+| Shared reads/signals | Mutation on A with cache/SSE on B; reader lag/reset and replica restart | Scoped fan-out reaches each replica; cache freshness/reconnect contract preserved |
+| Background work | Both replicas and data jobs running; owner crash and restart | Only designated claims/owners cause durable effects; no duplicate email/push/publication from replica startup |
+| Helper failure | All helpers absent, attempt lease lost/renewed, duplicate/late/invalid completion | Ordinary REST remains bounded and available where dependencies permit; jobs wait/retry within policy; no duplicate/stale publication |
+| Media | Private/unpublished input, quarantine, rejected content, cancel/delete/privacy change, large transfer and ranges | No early/private disclosure; validated publication only; streaming/Range/206/416/cache behavior matches contract |
+| Storage continuity | Inventory/version/retention restore; interrupted copy/move; missing or mismatched body | IDs and recoverable bytes preserved; only verified copies count; last good source retained until destination confirmed |
+| Gateway overload | Slow data, one busy replica, queue saturation, frontend disconnect, request timeout | Bounded queues/deadlines and explicit overload; no automatic uncertain-write replay; health responsive |
+| Replica failure | Abrupt kill, partition, drain, incompatible spare | Eligible spare replaces lost capacity; no stale completion or session receives traffic |
+| CP outage | Requests within grant validity, lease expiry, return and desired-state recovery | No CP call per request; existing authority expires within documented bound; sessions/readiness rebuild without claiming transparent failover |
+| Data outage/restore | Lost API reply, data service restart, DB restore rehearsal | Honest error/unknown outcome, durable replay and jobs preserved to agreed recovery point; no replica SQL fallback |
+| Isolation | Replica/helper attempts SQL/etcd access or excessive data API scope | Network denial and authorization rejection; runtime environment has no DB/signing/admin secrets |
+| Upgrade/rollback | Mixed compatible Java/data versions, in-flight jobs and old replay entries | Compatibility contract holds; one authoritative owner per capability; no implicit schema downgrade or stale writer |
+
+Observe gateway/Java/data latency and error rates, queues and age, active task
+attempts, dependency health, total DB connections and pool wait, signal lag,
+replica/grant expiry and storage integrity. Set numerical release thresholds
+from a representative baseline during J0/J8; none were measured here. Increasing
+replicas must not increase DB connection pools on replica hosts or unboundedly
+increase data-service load. Redact user content and credentials from evidence.
+
+## Existing verification to retain and adapt
+
+| Source | Reuse |
+| --- | --- |
+| [SessionCookieTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/identity/adapters/in/web/SessionCookieTests.java), [SessionRefreshTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/identity/adapters/in/web/SessionRefreshTests.java), [AutomatedWritePathsTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/shared/web/AutomatedWritePathsTests.java) | Browser session, refresh and fail-closed write behavior through the full ingress |
+| [IdempotencyFlowTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/idempotency/application/IdempotencyFlowTests.java), [OutboxWorkerTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/shared/outbox/OutboxWorkerTests.java) | Durable replay, concurrent operations, receipts with authoritative effects |
+| [TwoInstancesBroadcastTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/shared/broadcast/TwoInstancesBroadcastTests.java) | Existing fan-out expectations across API-backed replicas |
+| [NetworkReplicaTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/network/adapters/in/web/NetworkReplicaTests.java), [NetworkDisasterTests](../../../enois-backend/src/test/java/com/socialcoisa/rede/network/adapters/in/web/NetworkDisasterTests.java) | Public projection/visibility and legacy failure invariants when migrating corresponding capabilities |
+| [Storage replication](../../../enois-backend/src/test/java/com/socialcoisa/rede/network/adapters/in/web/NetworkStorageReplicationTests.java), [delivery](../../../enois-backend/src/test/java/com/socialcoisa/rede/network/adapters/in/web/NetworkStorageDeliveryTests.java), [versioning](../../../enois-backend/src/test/java/com/socialcoisa/rede/network/adapters/in/web/NetworkStorageVersioningTests.java), [rebalancing](../../../enois-backend/src/test/java/com/socialcoisa/rede/network/adapters/in/web/NetworkStorageRebalanceTests.java) | Data/byte continuity and object access/durability contracts |
+| [Legacy node executor harness](../../../enois-backend/scripts/tests/node-executor-test.sh) | Catalog cursor, configuration expiry, runtime execution and object-copy expectations where retained |
+| [GatewayTest](../../tests/GatewayTest.kf), [M3 process acceptance](../../scripts/test-application.py) | Gateway limits/fencing plus generic role/task/recovery baseline; extend with independent Java/browser clients |
+
+Backend MockMvc/H2 tests cannot alone prove gateway header fidelity, MariaDB
+transactions/locks, cross-process renewal, streaming, or denied network paths.
+Use independent clients, real process boundaries and controlled fault injection
+for these requirements. Run the relevant backend compilation/tests and platform
+build/tests for implementation changes; documentation review cannot replace them.
+
+## Legacy transition manifest
+
+Before retiring any legacy capability, record the following under restricted
+operator handling where it includes identities or sensitive operational state:
+
+| State | Transition requirement |
+| --- | --- |
+| Node approvals and API keys | Retain historical audit/consent. Issue fresh CP-scoped admission and explicit roles; do not reuse keys as CP/worker credentials or print them in manifests |
+| Outstanding tasks | Stop new legacy dispatch for the migrating capability; drain or fence old attempts; map durable IDs and outcomes or explicitly cancel/requeue with idempotency proof |
+| Sessions and OAuth state | Keep one authoritative identity store; preserve active session/hash/refresh semantics or plan an explicit user-visible invalidation; no per-replica reissuance |
+| Idempotency/outbox/audit | Preserve keys, hashes, replay outcomes, handler receipts and pending intents needed to avoid repeated effects across cutover |
+| Public projection cursors | Preserve compatible cursor/content versions or use an explicit bounded full reload with current visibility checks |
+| Storage catalog and byte roots | Inventory object IDs/digests, versions, placement status, retention and source paths; verify trusted destination copies before changing serving ownership |
+| Legacy authority terms | Archive as historical network state; do not translate numeric values into platform controller or database write epochs |
+| Participant limits and placement | Preserve declared capacity/bandwidth and known region data; do not silently authorize greater use or infer trust/physical failure domains |
+
+Leave legacy operational tables in place until their consumers and retention
+requirements are resolved. Applied Flyway migrations are immutable; make any
+necessary schema changes additive and owned by the data tier. Never delete a
+legacy object root just because its metadata has been copied.
+
+## Future Java transition sequence
+
+This sequence prepares the Java integration release, not M3 deployment commands.
+
+1. Accept the M3 baseline and J0 decisions. Capture the frontend contract, data
+   backup/restore evidence, compatibility matrix and legacy ownership manifest.
+2. Implement and validate data APIs/runtime isolation first. Test with isolated
+   restored or synthetic data and network-denied replicas. Never use a temporary
+   direct-DB Java replica to bridge missing APIs.
+3. Route staging traffic through the new gateway and two Java replicas. Validate
+   auth/read/write/media/task flows and faults. A partial slice is internal test
+   scope and must not advertise complete backend compatibility.
+4. Rehearse the per-capability owner switch. For any shared authoritative state,
+   stop/fence old writers and schedulers before enabling the replacement owner.
+   Coexistence is allowed only for disjoint capabilities with explicit ownership;
+   do not run an independently writable legacy and new task system for one job.
+5. Only after coverage and restore/rollback gates pass, prepare a separate
+   operator-reviewed Java cutover runbook with actual endpoints, credentials
+   delivered privately, backups, maintenance requirements, traffic controls,
+   quantitative stop conditions and responsible operators.
+6. Retire legacy endpoints/keys/jobs only after drain, data/byte verification,
+   observation and retention obligations. Unported auxiliary/community features
+   remain deferred or isolated under the approved ownership plan.
+
+## Rollback rules
+
+Before a Java cutover, retain the exact prior Java/platform artifacts, supported
+data API/schema versions, authoritative backups and a tested way to restore
+traffic and job ownership. Rollback must preserve committed writes and replay
+state. The platform `rollback` changes desired version/artifact intent; it does
+not restore a database, install the prior operator Java jar or reverse a schema
+migration.
+
+If the previous application can use the current Data Access contract and schema,
+withdraw/drain the new replicas and route only to the verified compatible
+previous version. If compatibility is absent, stop affected writes and use the
+operator's tested recovery/forward-fix procedure. Do not restore old direct-DB
+replicas into the new topology, enable dual writers, or downgrade applied schema
+as an automatic fallback. Resuming the old standalone architecture would be a
+separate controlled authority transition, not a platform replica rollback.
+
+Integration exit requires the full route manifest, API-only persistence, shared
+session/state behavior, media privacy/durability, one recovered useful delegated
+task, and fault/restore evidence. M4 data-node lifecycle, storage-fenced multi-node
+promotion, gateway HA and external community execution remain separate gates.

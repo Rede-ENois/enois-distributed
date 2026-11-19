@@ -1,0 +1,190 @@
+# 03 — Integration contracts and concrete gaps
+
+Status: proposed contracts and acceptance requirements. Example operation names
+below describe semantics; no new route, protobuf, Java API, or environment flag
+is claimed to exist.
+
+## Platform contracts to reuse
+
+| Contract | Already implemented | Integration work |
+| --- | --- | --- |
+| Admission and liveness | [NodeRegistry](../../proto/enois/control/v1/nodes.proto): Register/Heartbeat; per-node enrollment; process/session identity | Use existing agent; retain app readiness as a separate signal |
+| Role/deployment policy | [Platform schema](../../proto/enois/runtime/v1/platform.proto) and [DeploymentController](../../src/internal/application/DeploymentController.kf) | Explicit trusted replica/app/version grants; map no legacy authority implicitly |
+| Assignment and readiness | [Applications schema](../../proto/enois/control/v1/applications.proto): GetAssignment/Report, revision/generation, data endpoint/grant | Implement secure local context handoff and Java-specific dependency readiness |
+| Gateway relay | WorkerTunnel/Exchange; signed lease checked locally by gateway | Extend bounded HTTP compatibility; keep CP off the request path |
+| Artifact identity | [Artifacts](../../src/interop/internal/runtime/Artifacts.java) hashes worker/common jars | Add independent Java application identity and compatibility; current digest cannot attest the operator Java jar |
+
+The current HTTP adapter validates a loopback backend URI. It neither supervises
+that backend nor exposes a general application deployment/download API. Bundle
+and install Java explicitly; version equality alone is not artifact integrity.
+Keep platform runtime digest, Java artifact digest, application version,
+assignment generation, and data-schema compatibility distinct.
+
+## Workload context between agent and Java
+
+[WorkerApplication.assign](../../src/interop/internal/application/WorkerApplication.java)
+refreshes the bundled example backend's data token on matching assignments.
+For `http` mode it configures only the backend URL. The external Java process
+currently receives neither its assignment's data endpoint nor renewed token.
+A static startup variable cannot handle grants that expire with the controller
+lease, ten seconds by default.
+
+Recommended implementation direction: an authenticated local IPC interface,
+such as a private Unix socket in the replica namespace, from which Java obtains
+one immutable current workload context. Select its exact mechanism in work
+package J2. Required properties:
+
+- Bind app/node/session, deployment revision/generation, data endpoint, scoped
+  credential, and expiry into one context snapshot; never mix old authority with
+  a new destination. Validate audience/scope/version before use.
+- Allow only the intended Java process/agent identities to use IPC. Loopback
+  alone is not peer authentication on a shared host. Never expose a “read current
+  token” endpoint through application ingress or logs.
+- Rotate on refresh without restarting Java. Reject protected calls after expiry
+  or assignment loss; bound any cache and account for clock uncertainty.
+- Java needs only data authority. Keep tunnel/enrollment credentials inside the
+  agent and CP signing keys inside their trusted services.
+- Propagate withdrawal promptly, but retain expiry/fencing as the authoritative
+  bound. Do not promise immediate global revocation, which M3 does not provide.
+- Separate workload identity from user authority. A trusted replica grant alone
+  cannot authorize arbitrary writes on behalf of a supplied user ID.
+
+## Authoritative Data Access operations
+
+Keep MariaDB and reusable Java persistence inside the trusted data tier. Define
+versioned, bounded **domain operations**, rather than exposing SQL, table names,
+entity persistence, arbitrary callbacks, or an RPC-controlled long transaction.
+A successful operation commits all of its invariants inside that boundary.
+
+| Operation family | Minimum semantics to preserve |
+| --- | --- |
+| Identity/session | Login/refresh/logout/session lookup and revocation, account verification/sanctions, OAuth transient state and token handling, administrative/moderation identity |
+| Feed/post/community/profile | Authorized queries with pagination/projections; mutations with current membership/visibility/version checks, associated rows/counters, audit and outbox intent |
+| Command idempotency | Stable user/method/canonical-route/key scope, request hash, concurrent claim, durable outcome/status/body replay and conflict behavior |
+| Messaging/notifications | Current access checks, atomic message/notification state and durable signal intent, per-instance fan-out |
+| Media/object metadata | Ownership, quarantine, policy/current content revision, publication, deletion, digest/version/placement state, authorized transfer grants |
+| Durable jobs/outbox | Atomic business change plus intent, job/attempt IDs, leases, bounded retries, cancellation, stale/duplicate-result rejection, transactional effect receipts |
+| Maintenance | Bounded retention/reconciliation and controlled schema changes under explicit ownership |
+
+For each operation specify caller workload scope, validated user context,
+allowed resources, request/response size, deadline, consistency/version fields,
+idempotency and errors. Define API/schema compatibility and rollout ordering.
+M3's generic test-write authorization is not the Java session/permission model.
+Implement production caller validation and operation authorization rather than
+sharing a fixture operator token among replicas. Reuse current application error
+codes and frontend response shapes; internal
+service errors need an explicit mapping to those public contracts. Do not expose
+persistence classes or secrets in API responses.
+
+### Preserve transactions rather than remote CRUD sequences
+
+`PublishPostService.publish` currently performs mutable authorization checks and
+saves the post, optional article/poll state, feed distribution and outbox work in
+a local transaction. A replica cannot replace each save with an HTTP call and
+retain the enclosing `@Transactional` guarantee.
+
+Proposed publication flow:
+
+1. Java REST resolves the user and validates the request shape; it sends a
+   bounded publication command with validated user authority, expected revisions,
+   and stable idempotency information to the data service.
+2. The authoritative Java implementation rechecks mutable permissions and media
+   ownership; it atomically records the publication, associated records,
+   transaction-bound effects, audit/outbox/job intent, and replay outcome.
+3. The service returns a committed result. The replica formats the existing REST
+   response; a lost reply is resolved by the same operation ID/replay contract.
+4. Async listeners with durable effects consume persisted intent. Process-local
+   `AFTER_COMMIT` events must not become the only handoff for work that must
+   survive the replica or data process stopping.
+
+The exact set of existing side effects must be traced during J0/J3. Apply the
+same analysis to session refresh, messages, media publication, counters, and
+financial/domain operations beyond the first slice. Read-check-write permission
+races need authoritative validation, not a stale replica assertion.
+
+Retain `IdempotencyApplicationService` semantics at the authoritative operation
+boundary. Its current supplier callback and local transaction are not a remote
+API. Preserve existing scopes/response replay for migrated commands, including
+legacy entries needed across cutover. Do not retry an uncertain write as a new
+operation because a gateway/HTTP timeout occurred.
+
+## Gateway HTTP compatibility
+
+[HttpFrames](../../src/interop/internal/application/HttpFrames.java) currently
+allows request headers `authorization`, `content-type`, `accept`, `if-match`,
+`if-none-match`, `x-request-id`; responses allow `content-type`, `etag`,
+`cache-control`, `x-request-id`. Both gateway framing and worker forwarding apply
+filters. Update every relevant hop and test end to end.
+
+| Contract | Backend requirement / current mismatch | Planned treatment |
+| --- | --- | --- |
+| Public paths | Existing controllers use root paths; historical public ingress strips `/api`. Platform strips `/apps/APP_ID` | Preserve the existing public API mapping at ingress; specify rewrite order and callback/cookie URLs; do not add `/api` to every controller |
+| Sessions | Cookie auth becomes `X-Session-Token`; explicit session header supported. Current allowlist drops both | Carry Cookie and required explicit session headers; preserve precedence and shared session checks |
+| Login/refresh/logout | `AuthCookieAdvice` issues multiple `Set-Cookie` values; JSON does not carry auth tokens | Preserve separate cookie headers and deletion/expiry/security/path attributes; never comma-join cookies |
+| CSRF/CORS | Cookie writes require `X-CSRF-Protection: 1`; origins and credentialed OPTIONS matter | Carry Origin, relevant preflight headers, CSRF and required response CORS/Vary headers; preserve backend checks |
+| Idempotency/context | `Idempotency-Key`, device fingerprint and other route-specific headers are used | Inventory real consumers and add a reviewed allowlist; do not forward arbitrary identity headers |
+| Redirects/OAuth | Backend callback/external URL and Location semantics | Preserve Location/status and trusted scheme/host context; never follow backend redirects automatically |
+| Cache/download | Conditional requests, cache policy, download headers | Preserve semantics by endpoint; sensitive responses remain uncacheable |
+| Readiness/version | Java exposes `/health` and JSON `/version`; adapter asks `/healthz` and expects version as raw text | Add an explicit Java probe adapter/configurable contract while preserving public JSON; never count an empty fallback 200 as health |
+| SSE | `/conversations/stream` uses cookie auth and `text/event-stream` plus `X-Accel-Buffering: no` | Select a bounded streaming-capable gateway path with cancellation/drain/reconnect; current buffered tunnel cannot carry this stream |
+| Media | Current backend accepts much larger files and range responses | Dedicated authenticated transfer/origin path with Range/206/416, cache, conditional and download semantics; do not simply remove tunnel body limits |
+| Deadlines/concurrency | Current 1 MiB bodies, five-second deadline; one forwarded request at a time per replica tunnel loop | Measure real REST needs; bound budgets/queues, design concurrency separately from helper slots; keep no automatic gateway replay |
+| Proxy identity and rate limits | Replicas see loopback agent rather than the original network peer | Reconstruct only authenticated/validated proxy context; discard spoofable inbound context; verify IP/device/user limits across replicas |
+
+The backend's route surface can return empty 200 for unknown paths. Its machine
+API index is `/api/v1`; it does not currently publish OpenAPI. Build the endpoint
+inventory from controllers/route registries and tests, not a presumed
+`/openapi.json`. Probe success must validate payload and actual dependency state.
+No WebSocket requirement was established by the inspected SSE code; inventory
+other transports before choosing the final ingress design.
+
+## Shared state and background ownership
+
+Retain per-replica Caffeine caches and SSE emitters. Expose the existing DB-backed
+signal mechanism through bounded data APIs with independent reader positions,
+retention, lag/reset behavior and privacy scoping. One replica consuming a signal
+must not hide it from others. Preserve TTL/reconnect as recovery for lossy
+signals. This transport is separate from durable job delivery.
+
+Classify every scheduled method before two replicas run. Proposed owners:
+
+| Work | Owner |
+| --- | --- |
+| CP membership/placement/controller leases | Platform CP only |
+| Outbox claims and transaction-bound handlers | Trusted data/job service |
+| Auth/session retention, content retention, storage lifecycle and reconciliation | Explicit data-tier maintenance owner |
+| Scheduled publication, notifications/email/push/external synchronization | Durable data-tier job intent plus idempotent trusted executor |
+| Local cache maintenance, stream cleanup and health | Each Java replica if it cannot cause authoritative duplicate effects |
+
+`RedeApplication` globally enables scheduling; disabling only
+`NETWORK_SCHEDULER_ENABLED` does not remove every background owner or persistence
+bean. Separate assemblies/bean wiring must prove which jobs exist in each runtime.
+Include process-local throttles, deduplication guards, risk state and external
+integration caches in the shared-state audit; multi-replica rate limits must not
+silently multiply the permitted user traffic.
+
+## Delegation and storage preservation
+
+Use a single task owner per migrated capability. Version the input/result schema
+and give each execution a stable job ID, attempt ID, deadline, input revision,
+scoped object references and slot/resource budget. Workers claim/renew through
+the trusted task API; results are candidates until format, ownership, digest and
+semantic checks pass. Digests prove byte identity, not correct processing.
+
+A useful first candidate is a bounded trusted media sanitization/transcode task
+around existing
+[MediaFfmpegRunner](../../../enois-backend/src/main/java/com/socialcoisa/rede/media/application/MediaFfmpegRunner.java)
+behavior. Selection still requires a measured
+benefit, supported MIME/recipe contract and tests preserving current moderation
+and metadata rules. M3's `media.invert.v1` fixture is not a production transcode
+implementation. `DeploymentController` currently allowlists only that task and
+`text.uppercase.v1`; a new capability must be admitted, scoped, dispatched and
+validated end to end, not just declared in a worker handler. Private/unpublished content stays on trusted executors.
+
+Keep existing storage object IDs, versions, retention/tombstones, measured size
+and SHA-256, placement states and source bytes recoverable. Move the legacy
+“replica 0 on the CP” responsibility to trusted storage, not the new platform CP.
+Preserve “destination confirmed before removing source,” last-good-copy guards,
+participant quota/bandwidth and region diversity. Physical/rack failure domains
+cannot be inferred from region or host labels. M3's journal/media fixture does
+not supply a replicated MariaDB/object-store migration path.
