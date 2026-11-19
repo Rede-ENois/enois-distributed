@@ -34,7 +34,7 @@ while IFS= read -r dependency || [[ -n "$dependency" ]]; do
     cp "$dependency" "$runtime_stage/lib/deps/"
 done < <(tr ':' '\n' <target/classpath.txt)
 cp "$kof_jar" "$runtime_stage/lib/kof.jar"
-"$jlink_cmd" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.naming.dns,jdk.httpserver \
+"$jlink_cmd" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.zipfs,jdk.naming.dns,jdk.httpserver,jdk.net \
     --strip-debug --no-header-files --no-man-pages --compress=zip-6 --output "$runtime_stage/runtime"
 printf '%s\n' "$enois_version" >"$runtime_stage/VERSION"
 git rev-parse HEAD >"$runtime_stage/COMMIT"

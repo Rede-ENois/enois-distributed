@@ -71,6 +71,12 @@ public final class GatewayProbe implements AutoCloseable {
                             // The gateway must replace forged route metadata with its own selection.
                             var response=HttpResponse.newBuilder().setStatus(200).setBody(task.getRequest().toByteString())
                                 .addHeaders(Header.newBuilder().setName("content-type").setValue("application/x-protobuf"))
+                                .addHeaders(Header.newBuilder().setName("Retry-After").setValue("3"))
+                                .addHeaders(Header.newBuilder().setName("Vary").setValue("Accept"))
+                                .addHeaders(Header.newBuilder().setName("Vary").setValue("Origin"))
+                                .addHeaders(Header.newBuilder().setName("Access-Control-Allow-Origin").setValue("https://frontend.invalid"))
+                                .addHeaders(Header.newBuilder().setName("Set-Cookie").setValue("one=sample; Secure; HttpOnly"))
+                                .addHeaders(Header.newBuilder().setName("Set-Cookie").setValue("two=sample; Secure; HttpOnly"))
                                 .addHeaders(Header.newBuilder().setName("X-Enois-Worker").setValue("forged")).build();
                             next=complete(token,task.getRequestId(),response);
                         }
@@ -111,11 +117,55 @@ public final class GatewayProbe implements AutoCloseable {
                 check(response.headers().firstValue("x-enois-version").orElse("").equals("1.0.0"),"wrong version");
             }
             check(seen.equals(Set.of("a","b")),"round robin failed: "+seen);
-            var response=http("/apps/demo/posts","POST","opaque body".getBytes(),Map.of("Authorization","Bearer test","Content-Type","text/plain","X-Request-ID","request-1"));
+            var response = http("/apps/demo/posts", "POST", "opaque body".getBytes(), Map.of(
+                "Authorization", "Bearer test",
+                "Content-Type", "text/plain",
+                "X-Request-ID", "request-1",
+                "Idempotency-Key", "command-1",
+                "If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT",
+                "X-Forwarded-Host", "ignored.invalid"
+            ));
             var frame=HttpRequest.parseFrom(response.body());
             check(frame.getMethod().equals("POST") && frame.getBody().toStringUtf8().equals("opaque body"),"method/body changed");
             check(frame.getHeadersList().stream().anyMatch(h->h.getName().equalsIgnoreCase("Authorization") && h.getValue().equals("Bearer test")),"authorization lost");
+            check(frame.getHeadersList().stream().anyMatch(h -> h.getName().equalsIgnoreCase("Idempotency-Key")
+                && h.getValue().equals("command-1")), "idempotency key lost");
+            check(frame.getHeadersList().stream().anyMatch(h -> h.getName().equalsIgnoreCase("If-Unmodified-Since")
+                && h.getValue().equals("Thu, 01 Jan 1970 00:00:00 GMT")), "conditional request header lost");
+            check(frame.getHeadersList().stream().noneMatch(h -> h.getName().equalsIgnoreCase("X-Forwarded-Host")),
+                "untrusted proxy header forwarded");
+            check(response.headers().firstValue("Retry-After").orElse("").equals("3"), "Retry-After lost");
+            check(new HashSet<>(response.headers().allValues("Vary")).equals(Set.of("Accept", "Origin")), "Vary values lost");
             check(get("/apps/unknown/posts").statusCode()==503,"app scope ignored");
+        }
+        if ("true".equals(System.getenv("GATEWAY_JAVA_FRONTEND"))) {
+            var target = AppCodec.create(AppCodec.deploy(AppCodec.deployRequest("admin", "enois-backend", "0.1.0", "java")));
+            String credential = signer.issue(target, "java", "session-java", 30000);
+            call(poll(credential));
+            try (var replica = new Peer(credential)) {
+                var headers = Map.of("Cookie", "session=example", "Origin", "https://frontend.invalid");
+                var frontend = http("/api/v1/feed/posts/public-id?cursor=a%2Fb", "GET", new byte[0], headers);
+                check(frontend.statusCode() == 200, "frontend route did not reach the Java replica");
+                var frame = HttpRequest.parseFrom(frontend.body());
+                check(frame.getPath().equals("/feed/posts/public-id?cursor=a%2Fb"), "frontend rewrite changed the route");
+                check(frame.getHeadersList().stream().anyMatch(h -> h.getName().equalsIgnoreCase("Cookie")), "frontend cookie lost");
+                check(frontend.headers().firstValue("Access-Control-Allow-Origin").isPresent(), "frontend CORS header lost");
+                check(frontend.headers().allValues("Set-Cookie").size() == 2, "frontend cookie occurrences merged or lost");
+                var publication = http("/api/feed/posts", "POST", "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    Map.of("Cookie", "session=example", "X-CSRF-Protection", "1", "Idempotency-Key", "post-1"));
+                check(publication.statusCode() == 200, "publication did not reach the Java replica");
+                var postFrame = HttpRequest.parseFrom(publication.body());
+                check(postFrame.getPath().equals("/feed/posts") && postFrame.getMethod().equals("POST"),
+                    "publication rewrite changed the route");
+                check(postFrame.getHeadersList().stream().anyMatch(h -> h.getName().equalsIgnoreCase("X-CSRF-Protection")
+                    && h.getValue().equals("1")), "publication CSRF header lost");
+                check(get("/api/feed/posts").statusCode() == 405, "unsupported publication verb accepted");
+                var generic = http("/apps/enois-backend/feed/posts/public-id", "GET", new byte[0], headers);
+                check(generic.statusCode() == 404, "generic route reached the Java replica");
+                check(generic.headers().firstValue("Access-Control-Allow-Origin").isEmpty(), "CORS crossed generic ingress");
+                check(generic.headers().allValues("Set-Cookie").isEmpty(), "Set-Cookie crossed generic ingress");
+                check(get("/api/readyz").statusCode() == 404, "private readiness route exposed through frontend ingress");
+            }
         }
         return true;
     }

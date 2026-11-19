@@ -146,9 +146,9 @@ During a CP outage, existing signed authority lasts only until its bounded expir
 | Trusted data implementation | Private service endpoint, restricted DB account/pool, migrations and durable state, data authorization configuration | Automatic CP voter authority or community enrollment equivalence |
 | Task worker | Approved capabilities/slots and short-lived task-specific grants | Frontend session cookies, unrestricted DB/object-store credentials |
 
-Only the agent settings above already exist. The Java replica assembly/profile
-and workload-context settings have no implemented flags yet; name them during
-contract implementation. Audit SMTP/OAuth, push, signing, moderation, and other
+The Java replica launcher and workload-context settings are documented in the
+[Java integration contract](03-integration-contracts.md#java-integration-slice).
+Audit SMTP/OAuth, push, signing, moderation, and other
 integration secrets separately: move them to their owning trusted service where
 possible and give REST replicas only the minimum required authority.
 

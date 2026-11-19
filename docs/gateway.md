@@ -156,8 +156,14 @@ idempotency/data-plane operation IDs remain necessary for safe retries. A client
 disconnect does not prove backend cancellation; buffered M2 requests are bounded
 by their deadline. Default body limits remain 1 MiB, with the HTTP header/method
 contract in [application operations](applications.md#bring-a-generic-http-backend).
-Streaming, media transfer/ranges, cookies, frontend authentication, role-aware
-replica routing and gateway HA are not delivered by this refactor.
+The buffered application tunnel carries `Idempotency-Key`,
+`If-Modified-Since` and `If-Unmodified-Since` to the loopback backend.
+It carries `Retry-After`, `Last-Modified`, `Content-Disposition` and
+individual `Vary` values back to the client. The dedicated Java frontend mode
+also carries session, CORS and CSRF headers and preserves separate `Set-Cookie`
+values. The allowed routes and startup settings are in the
+[Java integration contract](backend-migration/03-integration-contracts.md).
+Streaming, media transfer and gateway HA remain separate integration work.
 
 ## Validation
 

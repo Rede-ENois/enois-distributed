@@ -12,7 +12,11 @@ main(args: String[]) {
         return
     }
     if (args.length != 0) { throw "APP001: use enois-gateway --help" }
-    var gateway = Gateway(Environment.text("GATEWAY_HTTP_HOST", "0.0.0.0"),
+    var host = Environment.text("GATEWAY_HTTP_HOST", "0.0.0.0")
+    if (Environment.text("GATEWAY_JAVA_FRONTEND", "false") == "true" && host != "127.0.0.1" && host != "::1") {
+        throw "GATEWAY001: Java frontend ingress requires a loopback HTTP listener behind the dedicated TLS ingress"
+    }
+    var gateway = Gateway(host,
         Environment.number("GATEWAY_HTTP_PORT", 8080, 0, 65535),
         Environment.number("GATEWAY_TUNNEL_PORT", 50061, 0, 65535),
         Environment.text("GATEWAY_KEY_FILE", ""), gatewayLimits())

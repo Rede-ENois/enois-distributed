@@ -1,8 +1,46 @@
 # 03 — Integration contracts and concrete gaps
 
-Status: proposed contracts and acceptance requirements. Example operation names
-below describe semantics; no new route, protobuf, Java API, or environment flag
-is claimed to exist.
+Status: migration contract and acceptance requirements. The Java integration
+slice below is the current implementation. Remaining operation examples describe
+the semantics required for future integration.
+
+## Java integration slice
+
+- The `java` worker mode binds the workload to the `enois-backend` app.
+  `WORKER_JAVA_VERSION`, `WORKER_JAVA_ARTIFACT` and
+  `WORKER_JAVA_ARTIFACT_SHA256` identify the operator-installed JAR.
+  `WORKER_JAVA_CONTEXT_SOCKET` is the absolute Unix socket path under a
+  private 0700 directory owned by the dedicated agent and application UID.
+- The version 1 socket frame supplies assignment identity, data HTTPS
+  endpoint and the expiring data grant. A renewal replaces the frame.
+  Withdrawal returns an empty connection. Both processes authenticate the
+  Unix peer against the directory owner. The Java process checks its own JAR
+  before using the snapshot.
+- `WORKER_BACKEND_ENDPOINT` points to the Java HTTPS listener on loopback.
+  `WORKER_JAVA_TLS_CERT_SHA256` pins the listener's leaf certificate.
+  Health reports require the expected assignment version from `/readyz`,
+  which checks the authorized Java data API over HTTPS.
+- On a dedicated frontend TLS ingress, set `GATEWAY_JAVA_FRONTEND=true`
+  with `GATEWAY_HTTP_HOST=127.0.0.1` or `::1`. The allowlist currently
+  serves session lookup, post readback, and publication under `/api` and
+  the corresponding v1 aliases. These routes carry session and CORS
+  headers. Publication requires CSRF for browser-cookie writes and
+  preserves the idempotency key. The generic `/apps` path
+  reserves the `enois-backend` ID for this dedicated ingress.
+- The data component uses the existing CP access lease wire format and
+  verifies its HMAC with the trusted data key. API v1 currently supports
+  authorized readiness, session lookup, post readback and a private
+  publication command with the existing durable idempotency scope. Update both
+  gateway and worker for the extended HTTP allowlist. Existing generic data
+  clients keep their original header set.
+
+The socket sends a single bounded frame on connect. The first four bytes
+are `ENJ1`. The fields are the app ID, app version, artifact SHA-256,
+revision, generation, node ID, session ID, expiry in Unix milliseconds,
+data endpoint and data credential, in that order. Strings use Java
+`DataOutputStream.writeUTF`. Generation and expiry use big-endian
+64-bit integers. The receiver accepts at most 16 KiB and rejects a
+truncated frame or trailing bytes.
 
 ## Platform contracts to reuse
 
@@ -110,16 +148,15 @@ operation because a gateway/HTTP timeout occurred.
 
 ## Gateway HTTP compatibility
 
-[HttpFrames](../../src/interop/internal/application/HttpFrames.java) currently
-allows request headers `authorization`, `content-type`, `accept`, `if-match`,
-`if-none-match`, `x-request-id`; responses allow `content-type`, `etag`,
-`cache-control`, `x-request-id`. Both gateway framing and worker forwarding apply
-filters. Update every relevant hop and test end to end.
+[HttpFrames](../../src/interop/internal/application/HttpFrames.java) applies
+explicit header lists at both the gateway and the worker. The dedicated
+Java ingress adds session and CORS support for the routes listed above.
+Generic application traffic uses the bounded REST allowlist.
 
 | Contract | Backend requirement / current mismatch | Planned treatment |
 | --- | --- | --- |
 | Public paths | Existing controllers use root paths; historical public ingress strips `/api`. Platform strips `/apps/APP_ID` | Preserve the existing public API mapping at ingress; specify rewrite order and callback/cookie URLs; do not add `/api` to every controller |
-| Sessions | Cookie auth becomes `X-Session-Token`; explicit session header supported. Current allowlist drops both | Carry Cookie and required explicit session headers; preserve precedence and shared session checks |
+| Sessions | The frontend ingress carries cookies and `X-Session-Token` to supported Java routes | Keep explicit-token precedence and read the current session from the data authority |
 | Login/refresh/logout | `AuthCookieAdvice` issues multiple `Set-Cookie` values; JSON does not carry auth tokens | Preserve separate cookie headers and deletion/expiry/security/path attributes; never comma-join cookies |
 | CSRF/CORS | Cookie writes require `X-CSRF-Protection: 1`; origins and credentialed OPTIONS matter | Carry Origin, relevant preflight headers, CSRF and required response CORS/Vary headers; preserve backend checks |
 | Idempotency/context | `Idempotency-Key`, device fingerprint and other route-specific headers are used | Inventory real consumers and add a reviewed allowlist; do not forward arbitrary identity headers |
@@ -137,6 +174,23 @@ inventory from controllers/route registries and tests, not a presumed
 `/openapi.json`. Probe success must validate payload and actual dependency state.
 No WebSocket requirement was established by the inspected SSE code; inventory
 other transports before choosing the final ingress design.
+
+### Streaming routes at the dedicated HTTPS ingress
+
+Route `GET /api/conversations/stream` from the existing frontend API origin
+to a trusted streaming listener. It validates the current session against the
+data service and serves user-scoped events. Preserve `text/event-stream`,
+`X-Accel-Buffering: no`, the heartbeat cadence and browser reconnect and
+polling. Bound connections per session and globally. A disconnect or drain
+closes the upstream stream. Each listener consumes signals with its own
+position.
+
+Route legacy `/api/storage/{key}` byte transfers to the trusted media origin.
+Preserve object-key encoding, request size limits and range and conditional
+responses. The origin checks current object authorization before streaming
+and cancels upstream transfers on client disconnect. The versioned frontend
+aliases follow the same ingress rules. Validate both routes separately from
+the 1 MiB buffered REST path before enabling them.
 
 ## Shared state and background ownership
 
