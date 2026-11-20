@@ -44,6 +44,14 @@ public final class ApplicationProbe {
                         byte[] body = new byte[HttpFrames.MAX_BODY+1];
                         exchange.sendResponseHeaders(200, body.length);
                         try { exchange.getResponseBody().write(body); } catch (java.io.IOException ignored) {}
+                    } else if (path.equals("/rest-headers")) {
+                        var headers = exchange.getRequestHeaders();
+                        boolean present = "command-1".equals(headers.getFirst("Idempotency-Key"))
+                            && "Thu, 01 Jan 1970 00:00:00 GMT".equals(headers.getFirst("If-Modified-Since"));
+                        exchange.getResponseHeaders().add("Content-Disposition", "attachment; filename=example.txt");
+                        exchange.getResponseHeaders().add("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT");
+                        exchange.getResponseHeaders().add("Retry-After", "3");
+                        exchange.sendResponseHeaders(present ? 429 : 400, -1);
                     } else {
                         byte[] body = (path.equals("/version") ? "2.3.4" : "ready").getBytes(java.nio.charset.StandardCharsets.UTF_8);
                         exchange.sendResponseHeaders(200, body.length); exchange.getResponseBody().write(body);
@@ -60,6 +68,16 @@ public final class ApplicationProbe {
             if (large.getStatus() != 502 || large.getBody().size() > 1024) return false;
             var escaped = HttpFrames.forward(client, base, application.protocol.HttpRequest.newBuilder().setMethod("GET").setPath("//other-host/path").build(), System.currentTimeMillis()+1000);
             if (escaped.getStatus() != 400) return false;
+            var restRequest = application.protocol.HttpRequest.newBuilder().setMethod("GET").setPath("/rest-headers")
+                .addHeaders(Header.newBuilder().setName("Idempotency-Key").setValue("command-1"))
+                .addHeaders(Header.newBuilder().setName("If-Modified-Since").setValue("Thu, 01 Jan 1970 00:00:00 GMT"))
+                .build();
+            var restReply = HttpFrames.forward(client, base, restRequest, System.currentTimeMillis() + 1000);
+            if (restReply.getStatus() != 429 || !restReply.getHeadersList().stream()
+                    .map(Header::getName).collect(java.util.stream.Collectors.toSet())
+                    .containsAll(java.util.Set.of("content-disposition", "last-modified", "retry-after"))) return false;
+            var dataReply = HttpFrames.dataForward(client, base, restRequest, System.currentTimeMillis() + 1000);
+            if (dataReply.getStatus() != 400 || dataReply.getHeadersCount() != 0) return false;
             try { WorkerApplication.validateConfiguration("http", "http://10.0.0.1:9000", ""); return false; }
             catch (IllegalArgumentException expected) {}
             return true;

@@ -37,8 +37,9 @@ public final class GatewayHttpListener implements AutoCloseable {
         try (exchange) {
             admitted = handler.acquire(path);
             if (!admitted) { HttpFrames.send(exchange, HttpFrames.response(503, "gateway capacity reached or stopping\n")); return; }
+            boolean frontend = handler.frontend(path);
             byte[] request;
-            try { request = HttpFrames.request(exchange, path).toByteArray(); }
+            try { request = HttpFrames.gatewayRequest(exchange, path, frontend).toByteArray(); }
             catch (IllegalArgumentException e) { HttpFrames.send(exchange, HttpFrames.response(413, "request exceeds gateway limits\n")); return; }
             HttpResponse response;
             try { response = HttpResponse.parseFrom(handler.handle(request)); }
@@ -46,7 +47,7 @@ public final class GatewayHttpListener implements AutoCloseable {
             for (var header : response.getHeadersList()) {
                 if (ROUTE_HEADERS.contains(header.getName().toLowerCase(java.util.Locale.ROOT))) exchange.getResponseHeaders().set(header.getName(), header.getValue());
             }
-            HttpFrames.send(exchange, response);
+            HttpFrames.sendGateway(exchange, response, frontend);
         } finally { if (admitted) handler.release(path); }
     }
     public synchronized int port() { return server == null ? address.getPort() : server.getAddress().getPort(); }

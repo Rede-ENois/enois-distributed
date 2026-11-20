@@ -5,10 +5,15 @@ import internal.state.StateStore
 import internal.application.DeploymentController
 import internal.application.AppCodec
 import internal.application.ApplicationProbe
+import internal.application.JavaWorkloadProbe
 import internal.control.registry.NodeRegistry
 import internal.control.NodeCodec
 import internal.control.testing.NodeProbe
 import kof.time
+
+test "private Java workload context renews and withdraws and pins the local artifact", "integration" {
+    assert(JavaWorkloadProbe.lifecycle())
+}
 
 test "deployment admission requires a live joined worker and fences stale session reports" {
     var store = NodeProbe.store(60000L)

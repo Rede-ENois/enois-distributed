@@ -20,6 +20,15 @@ public final class HttpFrames {
     public static final int MAX_BODY = 1024 * 1024;
     private static final Set<String> REQUEST_HEADERS = Set.of("authorization", "content-type", "accept", "if-match", "if-none-match", "x-request-id");
     private static final Set<String> RESPONSE_HEADERS = Set.of("content-type", "etag", "cache-control", "x-request-id");
+    private static final Set<String> REST_REQUEST_HEADERS = Set.of("idempotency-key", "if-modified-since", "if-unmodified-since");
+    private static final Set<String> REST_RESPONSE_HEADERS = Set.of("content-disposition", "last-modified", "retry-after", "vary");
+    private static final Set<String> DATA_REQUEST_HEADERS = Set.of("authorization", "content-type", "accept", "if-match", "x-enois-user-authorization", "range");
+    private static final Set<String> FRONTEND_REQUEST_HEADERS = Set.of("cookie", "x-session-token", "origin",
+        "access-control-request-method", "access-control-request-headers", "x-csrf-protection",
+        "x-client-origin", "x-device-fingerprint");
+    private static final Set<String> FRONTEND_RESPONSE_HEADERS = Set.of("access-control-allow-origin",
+        "access-control-allow-credentials", "access-control-allow-methods", "access-control-allow-headers",
+        "access-control-expose-headers", "access-control-max-age", "set-cookie", "location");
     private HttpFrames() {}
     public static byte[] read(InputStream stream) throws IOException {
         byte[] bytes = stream.readNBytes(MAX_BODY + 1);
@@ -27,10 +36,22 @@ public final class HttpFrames {
         return bytes;
     }
     public static HttpRequest request(HttpExchange exchange, String path) throws IOException {
+        return request(exchange, path, false, false);
+    }
+    public static HttpRequest gatewayRequest(HttpExchange exchange, String path, boolean frontend) throws IOException {
+        var frame = request(exchange, path, true, frontend);
+        if (!frontend) return frame;
+        var address = exchange.getRemoteAddress().getAddress().getHostAddress().split("%", 2)[0];
+        return frame.toBuilder().addHeaders(Header.newBuilder().setName("X-Enois-Client-IP").setValue(address)).build();
+    }
+    private static HttpRequest request(HttpExchange exchange, String path, boolean rest, boolean frontend) throws IOException {
         if (path.length() > 8192) throw new IllegalArgumentException("HTTP path exceeds 8192 characters");
         var result = HttpRequest.newBuilder().setMethod(exchange.getRequestMethod()).setPath(path).setBody(ByteString.copyFrom(read(exchange.getRequestBody())));
         exchange.getRequestHeaders().forEach((name, values) -> {
-            if (REQUEST_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) for (String value : values) result.addHeaders(Header.newBuilder().setName(name).setValue(value));
+            var normalized = name.toLowerCase(java.util.Locale.ROOT);
+            if (!normalized.startsWith("x-enois-") && requestHeaderAllowed(normalized, REQUEST_HEADERS, rest, frontend)) {
+                for (String value : values) result.addHeaders(Header.newBuilder().setName(name).setValue(value));
+            }
         });
         return result.build();
     }
@@ -39,13 +60,32 @@ public final class HttpFrames {
             .setBody(ByteString.copyFromUtf8(message)).build();
     }
     public static void send(HttpExchange exchange, HttpResponse response) throws IOException {
+        send(exchange, response, false, false);
+    }
+    public static void sendGateway(HttpExchange exchange, HttpResponse response, boolean frontend) throws IOException {
+        send(exchange, response, true, frontend);
+    }
+    private static void send(HttpExchange exchange, HttpResponse response, boolean rest, boolean frontend) throws IOException {
         if (response.getStatus() < 200 || response.getStatus() > 599 || response.getBody().size() > MAX_BODY) {
             response = response(502, "invalid backend response\n");
         }
-        for (var header : response.getHeadersList()) if (RESPONSE_HEADERS.contains(header.getName().toLowerCase(java.util.Locale.ROOT))) exchange.getResponseHeaders().add(header.getName(), header.getValue());
+        for (var header : response.getHeadersList()) {
+            if (responseHeaderAllowed(header.getName().toLowerCase(java.util.Locale.ROOT), rest, frontend)) {
+                exchange.getResponseHeaders().add(header.getName(), header.getValue());
+            }
+        }
         boolean noBody = exchange.getRequestMethod().equals("HEAD") || response.getStatus() == 204 || response.getStatus() == 304;
         exchange.sendResponseHeaders(response.getStatus(), noBody || response.getBody().isEmpty() ? -1 : response.getBody().size());
         if (!noBody) response.getBody().writeTo(exchange.getResponseBody());
+    }
+    private static boolean requestHeaderAllowed(String name, Set<String> allowed, boolean rest, boolean frontend) {
+        return allowed.contains(name) || (rest && REST_REQUEST_HEADERS.contains(name))
+            || (frontend && (FRONTEND_REQUEST_HEADERS.contains(name)
+                || name.equals("x-enois-client-ip") || name.equals("x-enois-ingress-proof")));
+    }
+    private static boolean responseHeaderAllowed(String name, boolean rest, boolean frontend) {
+        return RESPONSE_HEADERS.contains(name) || (rest && REST_RESPONSE_HEADERS.contains(name))
+            || (frontend && FRONTEND_RESPONSE_HEADERS.contains(name));
     }
     // Bound response allocation before the body subscriber receives each chunk.
     private static final class LimitedBody implements BodySubscriber<byte[]> {
@@ -83,9 +123,17 @@ public final class HttpFrames {
             || !(uri.getRawPath().isEmpty() || uri.getRawPath().equals("/"))) throw new IllegalArgumentException("APP001: backend/data endpoint must be http(s)://host:port");
         return URI.create(value.endsWith("/") ? value.substring(0, value.length()-1) : value);
     }
-    public static HttpResponse forward(HttpClient client, URI base, HttpRequest request, long deadline) { return forward(client,base,request,deadline,REQUEST_HEADERS); }
-    public static HttpResponse dataForward(HttpClient client, URI base, HttpRequest request, long deadline) { return forward(client,base,request,deadline,Set.of("authorization","content-type","accept","if-match","x-enois-user-authorization","range")); }
-    private static HttpResponse forward(HttpClient client, URI base, HttpRequest request, long deadline, Set<String> allowed) {
+    public static HttpResponse forward(HttpClient client, URI base, HttpRequest request, long deadline) {
+        return forward(client, base, request, deadline, REQUEST_HEADERS, true, false);
+    }
+    public static HttpResponse forwardJava(HttpClient client, URI base, HttpRequest request, long deadline) {
+        return forward(client, base, request, deadline, REQUEST_HEADERS, true, true);
+    }
+    public static HttpResponse dataForward(HttpClient client, URI base, HttpRequest request, long deadline) {
+        return forward(client, base, request, deadline, DATA_REQUEST_HEADERS, false, false);
+    }
+    private static HttpResponse forward(HttpClient client, URI base, HttpRequest request, long deadline, Set<String> allowed,
+            boolean rest, boolean frontend) {
         try {
             String path = request.getPath();
             if (!path.startsWith("/") || path.startsWith("//") || path.contains("#") || request.getBody().size() > MAX_BODY) return response(400, "invalid forwarded request\n");
@@ -95,14 +143,21 @@ public final class HttpFrames {
             var builder = java.net.http.HttpRequest.newBuilder(URI.create(base.toString() + path))
                 .timeout(Duration.ofMillis(Math.min(5000, remaining)))
                 .method(request.getMethod(), java.net.http.HttpRequest.BodyPublishers.ofByteArray(request.getBody().toByteArray()));
-            for (var h : request.getHeadersList()) if (allowed.contains(h.getName().toLowerCase(java.util.Locale.ROOT))) builder.header(h.getName(), h.getValue());
+            for (var header : request.getHeadersList()) {
+                var name = header.getName().toLowerCase(java.util.Locale.ROOT);
+                if (requestHeaderAllowed(name, allowed, rest, frontend)) {
+                    builder.header(header.getName(), header.getValue());
+                }
+            }
             var pending = client.sendAsync(builder.build(), info -> new LimitedBody());
             java.net.http.HttpResponse<byte[]> result;
             try { result = pending.get(Math.min(5000, remaining), TimeUnit.MILLISECONDS); }
             finally { if (!pending.isDone()) pending.cancel(true); }
             var reply = HttpResponse.newBuilder().setStatus(result.statusCode()).setBody(ByteString.copyFrom(result.body()));
             result.headers().map().forEach((name, values) -> {
-                if (RESPONSE_HEADERS.contains(name)) for (String value : values) reply.addHeaders(Header.newBuilder().setName(name).setValue(value));
+                if (responseHeaderAllowed(name, rest, frontend)) {
+                    for (String value : values) reply.addHeaders(Header.newBuilder().setName(name).setValue(value));
+                }
             });
             return reply.build();
         } catch (InterruptedException e) { Thread.currentThread().interrupt(); return response(502, "backend request interrupted\n"); }
@@ -112,5 +167,11 @@ public final class HttpFrames {
         var health = forward(client, base, HttpRequest.newBuilder().setMethod("GET").setPath("/healthz").build(), System.currentTimeMillis()+1000);
         var actual = forward(client, base, HttpRequest.newBuilder().setMethod("GET").setPath("/version").build(), System.currentTimeMillis()+1000);
         return health.getStatus() == 200 && actual.getStatus() == 200 && actual.getBody().toStringUtf8().trim().equals(version);
+    }
+
+    public static boolean javaReady(HttpClient client, URI base, String version) {
+        var reply = forward(client, base, HttpRequest.newBuilder().setMethod("GET").setPath("/readyz").build(),
+            System.currentTimeMillis() + 2000);
+        return reply.getStatus() == 200 && reply.getBody().toStringUtf8().equals(version + "\n");
     }
 }

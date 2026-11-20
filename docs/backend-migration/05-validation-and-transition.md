@@ -7,6 +7,23 @@ behavior must be rerun and extended during implementation.
 
 ## Acceptance evidence
 
+### J6 local process test
+
+`scripts/test-java-integration.py` runs a packaged gateway, control plane,
+three agents and Java replicas, a trusted Java data service, and real etcd.
+The script provisions its own TLS and persistent H2 fixtures. It exercises
+the browser-facing HTTPS API with a cookie jar, including CORS, CSRF, login,
+refresh rotation and logout. It checks publication on one replica, readback
+on another, spare placement after the writing Java process stops, and replay
+with the original idempotency key.
+
+Build the platform runtime and use `./mvnw -Preplica,dados-distribuidos package`
+in the backend. The script takes explicit paths to both Java JARs, an H2 JAR,
+a JDK, etcd, and the platform runtime. Run it with `--help` for the arguments.
+The H2 test uses the real Java storage code and has no SQL listener. MariaDB
+11.4, replica network-denial rules, a production-compatible proxy, and a
+browser running the real frontend remain staging acceptance checks.
+
 Run implementation verification in isolated staging with the actual Java API,
 MariaDB adapter, gateway, agents and trusted data services. Two trusted Java
 replicas on independent failure domains plus a compatible spare expose failures

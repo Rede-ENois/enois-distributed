@@ -9,6 +9,7 @@ import internal.application.AppCodec
 import internal.application.LeaseSigner
 import application.protocol.TunnelExchange
 import application.protocol.TunnelLease
+import box.Environment
 import java.lang.System
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
@@ -24,6 +25,7 @@ class GatewayRouter implements GatewayHttpHandler {
     private Semaphore requests
     private AtomicBoolean closed
     private Long cursor
+    private Bool javaFrontend
 
     public constructor(String keyFile, GatewayLimits limits) {
         if (limits.requestMs < 1 || limits.requestMs > 60000 || limits.pollMs < 1 ||
@@ -38,6 +40,7 @@ class GatewayRouter implements GatewayHttpHandler {
         this.requests = new Semaphore(limits.maxRequests)
         this.closed = new AtomicBoolean(false)
         this.cursor = 0L
+        this.javaFrontend = Environment.text("GATEWAY_JAVA_FRONTEND", "false") == "true"
     }
 
     public Bool acquire(String path) {
@@ -49,17 +52,50 @@ class GatewayRouter implements GatewayHttpHandler {
         if (this.pathOnly(path) != "/healthz") { this.requests.release() }
     }
 
+    public Bool frontend(String path) {
+        var route = this.pathOnly(path)
+        if (!this.javaFrontend || !route.startsWith("/api/")) { return false }
+        route = this.applicationPath(route)
+        if (route == "/auth/me" || this.browserWrite(route)) { return true }
+        var prefix = "/feed/posts/"
+        if (!route.startsWith(prefix)) { return false }
+        var post = route.substring(prefix.length)
+        return post.length > 0 && post.indexOf("/") < 0
+    }
+
+    private String applicationPath(String path) {
+        if (path.startsWith("/api/v1/")) { return path.substring(7) }
+        return path.substring(4)
+    }
+
+    private Bool browserWrite(String path) {
+        return path == "/feed/posts" || path == "/auth/login" || path == "/auth/2fa/verify" ||
+            path == "/auth/refresh" || path == "/auth/logout"
+    }
+
     public Byte[] handle(Byte[] bytes) {
         var request = GatewayCodec.request(bytes)
         var path = this.pathOnly(request.getPath())
         if (this.closed.get()) { return GatewayCodec.error(503, "gateway stopping") }
         if (path == "/healthz") { return GatewayCodec.error(200, "gateway running") }
-        if (!path.startsWith("/apps/")) { return GatewayCodec.error(404, "use /apps/APP_ID/PATH") }
-        var tail = path.substring(6)
-        var slash = tail.indexOf("/")
-        var app = tail
+        var app = "enois-backend"
         var route = "/"
-        if (slash >= 0) { app = tail.substring(0, slash); route = tail.substring(slash) }
+        if (this.frontend(path)) {
+            route = this.applicationPath(path)
+            var write = this.browserWrite(route)
+            var method = request.getMethod()
+            if (method != "OPTIONS" && ((!write && method != "GET" && method != "HEAD") ||
+                    (write && method != "POST"))) {
+                return GatewayCodec.error(405, "HTTP method not supported")
+            }
+        } else {
+            if (!path.startsWith("/apps/")) { return GatewayCodec.error(404, "use /apps/APP_ID/PATH") }
+            var tail = path.substring(6)
+            var slash = tail.indexOf("/")
+            app = tail
+            if (slash >= 0) { app = tail.substring(0, slash); route = tail.substring(slash) }
+            if (app == "enois-backend") { return GatewayCodec.error(404, "use the dedicated frontend API ingress") }
+        }
         try { AppCodec.validate(app, "1") } catch (String error) { return GatewayCodec.error(404, "invalid application route") }
         var method = request.getMethod()
         if (method != "GET" && method != "HEAD" && method != "POST" && method != "PUT" &&
