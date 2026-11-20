@@ -2,3 +2,5 @@
 /build/
 /dist/
 /var/enois-cp/
+/dumps/
+/db-creds.info

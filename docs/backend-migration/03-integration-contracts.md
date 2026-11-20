@@ -22,17 +22,24 @@ the semantics required for future integration.
   which checks the authorized Java data API over HTTPS.
 - On a dedicated frontend TLS ingress, set `GATEWAY_JAVA_FRONTEND=true`
   with `GATEWAY_HTTP_HOST=127.0.0.1` or `::1`. The allowlist currently
-  serves session lookup, post readback, and publication under `/api` and
-  the corresponding v1 aliases. These routes carry session and CORS
+  serves login, second-factor verification, refresh, logout, session lookup,
+  post readback, and publication under `/api` and the corresponding v1
+  aliases. These routes carry session and CORS
   headers. Publication requires CSRF for browser-cookie writes and
   preserves the idempotency key. The generic `/apps` path
   reserves the `enois-backend` ID for this dedicated ingress.
 - The data component uses the existing CP access lease wire format and
   verifies its HMAC with the trusted data key. API v1 currently supports
-  authorized readiness, session lookup, post readback and a private
+  authorized readiness, browser session operations, session lookup, post readback and a private
   publication command with the existing durable idempotency scope. Update both
   gateway and worker for the extended HTTP allowlist. Existing generic data
   clients keep their original header set.
+- For session writes, the gateway discards inbound `X-Enois-*` headers and
+  supplies the TCP peer address. The assigned worker authenticates that
+  address to Java using the current data grant and the pinned HTTPS listener.
+  The local test ingress represents a single peer. A production reverse proxy
+  needs an authenticated client-address handoff before IP-based controls can
+  distinguish users behind the proxy.
 
 The socket sends a single bounded frame on connect. The first four bytes
 are `ENJ1`. The fields are the app ID, app version, artifact SHA-256,

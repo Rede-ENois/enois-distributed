@@ -39,14 +39,17 @@ public final class HttpFrames {
         return request(exchange, path, false, false);
     }
     public static HttpRequest gatewayRequest(HttpExchange exchange, String path, boolean frontend) throws IOException {
-        return request(exchange, path, true, frontend);
+        var frame = request(exchange, path, true, frontend);
+        if (!frontend) return frame;
+        var address = exchange.getRemoteAddress().getAddress().getHostAddress().split("%", 2)[0];
+        return frame.toBuilder().addHeaders(Header.newBuilder().setName("X-Enois-Client-IP").setValue(address)).build();
     }
     private static HttpRequest request(HttpExchange exchange, String path, boolean rest, boolean frontend) throws IOException {
         if (path.length() > 8192) throw new IllegalArgumentException("HTTP path exceeds 8192 characters");
         var result = HttpRequest.newBuilder().setMethod(exchange.getRequestMethod()).setPath(path).setBody(ByteString.copyFrom(read(exchange.getRequestBody())));
         exchange.getRequestHeaders().forEach((name, values) -> {
             var normalized = name.toLowerCase(java.util.Locale.ROOT);
-            if (requestHeaderAllowed(normalized, REQUEST_HEADERS, rest, frontend)) {
+            if (!normalized.startsWith("x-enois-") && requestHeaderAllowed(normalized, REQUEST_HEADERS, rest, frontend)) {
                 for (String value : values) result.addHeaders(Header.newBuilder().setName(name).setValue(value));
             }
         });
@@ -77,7 +80,8 @@ public final class HttpFrames {
     }
     private static boolean requestHeaderAllowed(String name, Set<String> allowed, boolean rest, boolean frontend) {
         return allowed.contains(name) || (rest && REST_REQUEST_HEADERS.contains(name))
-            || (frontend && FRONTEND_REQUEST_HEADERS.contains(name));
+            || (frontend && (FRONTEND_REQUEST_HEADERS.contains(name)
+                || name.equals("x-enois-client-ip") || name.equals("x-enois-ingress-proof")));
     }
     private static boolean responseHeaderAllowed(String name, boolean rest, boolean frontend) {
         return RESPONSE_HEADERS.contains(name) || (rest && REST_RESPONSE_HEADERS.contains(name))

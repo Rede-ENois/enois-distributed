@@ -119,7 +119,7 @@ public final class WorkerApplication implements AutoCloseable {
                     completed = task.getRequestId();
                     response = javaWorkload == null
                         ? HttpFrames.forward(http, backend, task.getRequest(), task.getDeadlineUnixMs())
-                        : HttpFrames.forwardJava(http, backend, task.getRequest(), task.getDeadlineUnixMs());
+                        : HttpFrames.forwardJava(http, backend, signIngress(task.getRequest()), task.getDeadlineUnixMs());
                 } else if (!ready.get()) Thread.sleep(200);
             } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
             catch (Exception e) {
@@ -127,6 +127,24 @@ public final class WorkerApplication implements AutoCloseable {
                 if (Thread.currentThread().isInterrupted()) break;
                 try { Thread.sleep(250); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
             }
+        }
+    }
+
+    private HttpRequest signIngress(HttpRequest request) {
+        if (!request.getPath().startsWith("/auth/") || !request.getMethod().equals("POST")) return request;
+        var ip = request.getHeadersList().stream()
+            .filter(header -> header.getName().equalsIgnoreCase("X-Enois-Client-IP"))
+            .findFirst();
+        String grant = current.get().getDataToken();
+        if (ip.isEmpty() || grant.isEmpty()) return request;
+        try {
+            var mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            var utf8 = java.nio.charset.StandardCharsets.UTF_8;
+            mac.init(new javax.crypto.spec.SecretKeySpec(grant.getBytes(utf8), "HmacSHA256"));
+            var proof = java.util.HexFormat.of().formatHex(mac.doFinal(("j6-ingress\n" + ip.get().getValue()).getBytes(utf8)));
+            return request.toBuilder().addHeaders(Header.newBuilder().setName("X-Enois-Ingress-Proof").setValue(proof)).build();
+        } catch (java.security.GeneralSecurityException failure) {
+            throw new IllegalStateException("Cannot authenticate Java ingress context", failure);
         }
     }
     private void stopAssignment() {
