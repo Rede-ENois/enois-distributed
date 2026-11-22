@@ -3,21 +3,23 @@ import internal.data_access.DataPlane
 import internal.data_access.DataHttpListener
 import internal.data_access.DataHttpHandler
 import internal.data_access.PrivateText
-import internal.state.JournalStateStore
 import internal.state.StateStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 class DataNode {
-    private JournalStateStore store
+    private StateStore store
     private DataHttpListener listener
     private CountDownLatch stopped
     private AtomicBoolean closed
-    public constructor(String host, Int port, String directory, String app, String keyFile, String operatorFile, Long leaseMs, Int maxJobs) {
-        this.store = new JournalStateStore(directory)
+    public constructor(String host, Int port, StateStore store, String app, String keyFile, String operatorFile,
+                       Long leaseMs, Int maxJobs, String keyStore, String tlsPassword) {
+        this.store = store
+        var ready = false
         try {
-            var plane = DataPlane(this.store as StateStore, keyFile, PrivateText.read(operatorFile), app, leaseMs, maxJobs)
-            this.listener = new DataHttpListener(host, port, plane as DataHttpHandler)
-        } catch (String error) { this.store.close(); throw error }
+            var plane = DataPlane(store, keyFile, PrivateText.read(operatorFile), app, leaseMs, maxJobs)
+            this.listener = new DataHttpListener(host, port, plane as DataHttpHandler, keyStore, tlsPassword)
+            ready = true
+        } finally { if (!ready) { store.close() } }
         this.stopped = new CountDownLatch(1)
         this.closed = new AtomicBoolean(false)
     }

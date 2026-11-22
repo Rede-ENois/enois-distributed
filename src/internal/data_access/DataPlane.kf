@@ -82,7 +82,7 @@ class DataPlane implements DataHttpHandler {
                         }
                         if (job.getStatusValue() == 2) { running = running + 1 }
                     }
-                    result = DataDecision(200, DataCodec.text(200, "enois_jobs_queued " + queued + "\nenois_jobs_running " + running + "\nenois_oldest_queue_ms " + oldest + "\nenois_store_owners 1\nenois_jdbc_connections 0"), false)
+                    result = DataDecision(200, DataCodec.text(200, "enois_jobs_queued " + queued + "\nenois_jobs_running " + running + "\nenois_oldest_queue_ms " + oldest + "\nenois_store_owners 1\nenois_jdbc_connections " + this.store.jdbcConnections()), false)
                 }
                 if (result.status == 0) { result = this.jobs.handle(route, request, actor, state, edit, write) }
                 if (!result.changed && !fenced) { return result.response }

@@ -1,36 +1,131 @@
 package internal.data_access;
-import com.sun.net.httpserver.*;
-import application.protocol.*;
+
+import application.protocol.Header;
+import application.protocol.HttpResponse;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 import internal.application.HttpFrames;
+import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.util.concurrent.*;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+
 public final class DataHttpListener implements AutoCloseable {
     private final InetSocketAddress address;
     private final DataHttpHandler handler;
-    private final ExecutorService executor=Executors.newVirtualThreadPerTaskExecutor();
-    private final Semaphore admitted=new Semaphore(64);
-    private HttpServer server;private boolean closed;
-    public DataHttpListener(String host,int port,DataHttpHandler handler){HttpFrames.serverLimits();address=new InetSocketAddress(host,port);this.handler=handler;}
-    public synchronized void start(){if(closed||server!=null)throw new IllegalStateException("DATA_STATE: listener started/closed");try{
-        server=HttpServer.create(address,32);server.setExecutor(executor);server.createContext("/",this::serve);server.start();
-    }catch(java.io.IOException e){throw new IllegalStateException("DATA_STATE: cannot bind listener",e);}}
-    private void serve(HttpExchange exchange)throws java.io.IOException {
-        boolean slot=false;
-        try(exchange){
-            slot=admitted.tryAcquire();if(!slot){HttpFrames.send(exchange,HttpFrames.response(503,"data API saturated\n"));return;}
-            String path=exchange.getRequestURI().getRawPath();if(exchange.getRequestURI().getRawQuery()!=null)path+="?"+exchange.getRequestURI().getRawQuery();
-            HttpResponse response;
-            try{
-                var request=HttpFrames.request(exchange,path).toBuilder();
-                for(String name:Set.of("Range","X-Enois-User-Authorization"))for(String value:exchange.getRequestHeaders().getOrDefault(name,java.util.List.of()))request.addHeaders(Header.newBuilder().setName(name).setValue(value));
-                response=HttpResponse.parseFrom(handler.handle(request.build().toByteArray()));
-            }catch(IllegalArgumentException e){response=HttpFrames.response(413,"invalid or oversized data request\n");}
-            catch(Exception e){response=HttpFrames.response(500,"data API internal failure\n");}
-            for(var h:response.getHeadersList())if(Set.of("content-range","accept-ranges").contains(h.getName().toLowerCase(java.util.Locale.ROOT)))exchange.getResponseHeaders().set(h.getName(),h.getValue());
-            HttpFrames.send(exchange,response);
-        }finally{if(slot)admitted.release();}
+    private final SSLContext tls;
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final Semaphore admitted = new Semaphore(64);
+    private HttpServer server;
+    private boolean closed;
+
+    public DataHttpListener(String host, int port, DataHttpHandler handler, String keyStore, String passwordFile) {
+        HttpFrames.serverLimits();
+        address = new InetSocketAddress(host, port);
+        this.handler = handler;
+        tls = keyStore.isEmpty() ? null : serverTls(keyStore, passwordFile);
     }
-    public synchronized int port(){return server==null?address.getPort():server.getAddress().getPort();}
-    public synchronized void close(){if(!closed){closed=true;if(server!=null)server.stop(0);executor.shutdownNow();}}
+
+    private static SSLContext serverTls(String keyStore, String passwordFile) {
+        char[] password = PrivateText.read(passwordFile).toCharArray();
+        try {
+            var path = Path.of(keyStore);
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+                    || !Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)
+                        .equals(PosixFilePermissions.fromString("rw-------"))) {
+                throw new IOException("invalid keystore permissions");
+            }
+            var identity = KeyStore.getInstance("PKCS12");
+            try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                identity.load(input, password);
+            }
+            var managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            managers.init(identity, password);
+            var context = SSLContext.getInstance("TLS");
+            context.init(managers.getKeyManagers(), null, null);
+            return context;
+        } catch (IOException | GeneralSecurityException error) {
+            throw new IllegalArgumentException("DATA_INPUT: cannot load the private Data Access TLS identity", error);
+        } finally {
+            Arrays.fill(password, '\0');
+        }
+    }
+
+    public synchronized void start() {
+        if (closed || server != null) throw new IllegalStateException("DATA_STATE: listener started/closed");
+        try {
+            if (tls == null) {
+                server = HttpServer.create(address, 32);
+            } else {
+                var https = HttpsServer.create(address, 32);
+                https.setHttpsConfigurator(new HttpsConfigurator(tls));
+                server = https;
+            }
+            server.setExecutor(executor);
+            server.createContext("/", this::serve);
+            server.start();
+        } catch (IOException error) {
+            throw new IllegalStateException("DATA_STATE: cannot bind listener", error);
+        }
+    }
+
+    private void serve(HttpExchange exchange) throws IOException {
+        boolean slot = false;
+        try (exchange) {
+            slot = admitted.tryAcquire();
+            if (!slot) {
+                HttpFrames.send(exchange, HttpFrames.response(503, "data API saturated\n"));
+                return;
+            }
+            String path = exchange.getRequestURI().getRawPath();
+            if (exchange.getRequestURI().getRawQuery() != null) path += "?" + exchange.getRequestURI().getRawQuery();
+            HttpResponse response;
+            try {
+                var request = HttpFrames.request(exchange, path).toBuilder();
+                for (String name : Set.of("Range", "X-Enois-User-Authorization")) {
+                    for (String value : exchange.getRequestHeaders().getOrDefault(name, List.of())) {
+                        request.addHeaders(Header.newBuilder().setName(name).setValue(value));
+                    }
+                }
+                response = HttpResponse.parseFrom(handler.handle(request.build().toByteArray()));
+            } catch (IllegalArgumentException error) {
+                response = HttpFrames.response(413, "invalid or oversized data request\n");
+            } catch (Exception error) {
+                response = HttpFrames.response(500, "data API internal failure\n");
+            }
+            for (var header : response.getHeadersList()) {
+                if (Set.of("content-range", "accept-ranges").contains(header.getName().toLowerCase(Locale.ROOT))) {
+                    exchange.getResponseHeaders().set(header.getName(), header.getValue());
+                }
+            }
+            HttpFrames.send(exchange, response);
+        } finally {
+            if (slot) admitted.release();
+        }
+    }
+
+    public synchronized int port() { return server == null ? address.getPort() : server.getAddress().getPort(); }
+
+    @Override
+    public synchronized void close() {
+        if (closed) return;
+        closed = true;
+        if (server != null) server.stop(0);
+        executor.shutdownNow();
+    }
 }

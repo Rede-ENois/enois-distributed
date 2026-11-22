@@ -1,8 +1,10 @@
 # 04 — Delivery plan
 
-Status: proposed work packages for the Java integration stage. No implementation
-package below is complete. The source assessment in this folder is the planning
-deliverable; detailed endpoint/transaction inventory remains implementation work.
+The J6 functional slice passed on the development hosts on 2026-11-20. It used
+the temporary `DadosApplication` data owner. J7 follows the original
+[trusted data-plane design](../system/data_plane.md), with native `enois-data`
+as the Data Access API and the Java backend as a trusted REST replica.
+[J7 architecture and tunnel setup](https://github.com/foxxocloud/enois-distributed-deploy/blob/main/docs/j7-architecture.md)
 
 M3 review, testing and deployment remain an independent prerequisite owned by
 the current M3 work. This plan neither changes that work nor treats generic M3
@@ -24,7 +26,8 @@ flowchart LR
     J3 --> J6
     J4 --> J6
     J5 --> J6
-    J6 --> J7[J7 remaining API, media and task coverage]
+    J6 --> Native[Native Data Access and J6 contract parity]
+    Native --> J7[J7 remaining API, media and task coverage]
     J7 --> J8[J8 transition rehearsal and acceptance]
 ```
 
@@ -44,13 +47,47 @@ not complete until every route it advertises has the required adaptations.
 | J4 | Extend gateway and worker forwarding for session/CSRF/CORS/idempotency/redirect headers; agree external paths; design SSE and media routes | Platform HTTP framing/gateway routing and tests; Java filters/auth/CORS/streams/media | Real browser login/refresh/logout and authorized writes work through ingress; unknown/probe paths are handled correctly; selected streaming/media design has bounded behavior |
 | J5 | Adapt broadcast/sessions/shared security state; classify and relocate every durable/side-effecting scheduled task; preserve outbox receipts and external-effect idempotency | `shared/broadcast`, caches, message streams, throttles, retention/publish/notification/integration workers | Cross-replica invalidation and user events; shared session/revocation behavior; no duplicate scheduled business effects; no replica DB calls |
 | J6 | First end-to-end trusted Java slice: auth, public read, text publication and readback across two ready replicas plus a compatible spare | Java API/data clients, CP grants/deployment, gateway, acceptance fixtures | Frontend requests use the gateway; writes on A visible on B; replica loss selects spare; no DB configuration/connectivity on replicas; committed data and replay preserved |
-| J7 | Complete remaining advertised API surfaces, private/message flows, bulk media/storage semantics, and one useful versioned delegated task | Remaining Java domains, trusted media path, task adapters, storage catalog/placement migration | Complete route manifest passes; private media and privacy/deletion revisions enforced; task interruption/duplication cannot publish stale or duplicate effects; helpers may all disappear |
+| J7 | Extend native `enois-data` and reach J6 contract parity, then complete advertised APIs, private/message flows, bulk media/storage semantics, and one useful versioned delegated task | Kof Data Access and dispatcher, MariaDB adapters, Java REST clients, trusted media path, storage catalog/placement migration | J6 passes against native Data Access; complete route manifest passes; private media and privacy/deletion revisions enforced; task interruption/duplication cannot publish stale or duplicate effects; helpers may all disappear |
 | J8 | Rehearse legacy-state/identity/task transition, restore and Java rollback; capture operational budgets and final evidence | Isolated staging, transition manifest, release artifacts, data backups and acceptance tests | [Validation matrix](05-validation-and-transition.md) passes; operator-approved transition/rollback inputs exist; full integration gate reviewed before public cutover |
 
 Each implementation package should name its API/schema version, tests, affected
 repositories, and rollback compatibility before coding. Keep platform integration
 changes and Java changes traceable to the same contract; neither repo may claim
 the other side exists based on documentation alone.
+
+## J7 data ownership and cutover
+
+`enois-data` owns grant verification, application data operations, storage
+transactions, task attempts and media publication. The Java replica keeps the
+frontend REST contract and reaches the native endpoint using the existing
+worker-issued Data Access context. Kof owns policy. Driver calls and codecs can
+use the platform's existing JVM interop boundary. The MariaDB credential belongs
+to the native data node. The gateway and execution roles use their existing
+platform transports and scoped grants.
+
+1. Establish the native MariaDB adapter and verify ownership, recovery and
+   durable task state in an isolated database. The version 1 adapter persists
+   generic Data Access state. The business data still uses the existing tables.
+2. Implement J6-equivalent session lookup, login, verification, refresh, logout,
+   post read and transactional publication against the existing schema. Verify
+   cookie behavior, permissions, fenced grants, idempotency and the outbox on a
+   representative database copy.
+3. Re-run J6 against `enois-data`, then switch the development inventory to the
+   native service with a single owner for application writes. Retire the J6 data
+   JAR from deployment at that handoff.
+4. Complete the J7 route inventory, private/media and SSE paths, and delegated
+   task using the same native authority. Preserve storage revisions and test
+   disappearing helpers and stale completions before J8.
+
+The existing replica client uses `/internal/data/v1` and validates
+`X-Enois-Data-Protocol: 1` during readiness. Post read uses viewer-aware
+visibility and enrichment. Post publication resolves the user, checks panic
+mode, and commits the post, replay record and outbox together. Session routes
+resolve and rotate the existing tokens and preserve the repeated `Set-Cookie`
+headers. The native adapter's generic `/v1/apps/` operations exercise storage and
+task recovery. Browser parity uses the business schema and its own SQL
+operations. [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
+[Replica compatibility contract](03-integration-contracts.md#java-integration-slice)
 
 ## Detailed inventory required by J0
 
@@ -80,7 +117,7 @@ implementation or public cutover and should not be silently decided by an agent.
 
 | Decision | Recommended direction | Needed by |
 | --- | --- | --- |
-| Java data-service packaging and integration with `enois-data` | Reuse Java persistence and transaction-sensitive rules inside one authenticated trusted data boundary; choose assembly/protocol with explicit authorization ownership | J1/J3 |
+| Native data authority | Use `enois-data` for authoritative operations and MariaDB storage. Preserve the J6 contract at the transition to J7 | J7 |
 | Agent-to-Java workload-context mechanism | Authenticated private local IPC with immutable snapshots and bounded renewal; keep tunnel credentials in the agent | J2 |
 | Java artifact delivery/compatibility | Operator-installed immutable artifact with independent digest; retain existing platform bundle attestation | J2/J6 |
 | Public path/origin contract | Preserve current frontend URLs and auth semantics with explicit ingress rewrites and trusted proxy context | J4 |

@@ -187,6 +187,35 @@ and denied direct DB connectivity for replicas and workers. There is no temporar
 direct-DB integration mode. See the
 [integration path](backend_execution.md#integrating-the-existing-java-backend).
 
+### Native MariaDB adapter for J7
+
+`enois-data` selects its existing journal by default. `DATA_STORE=mariadb`
+selects an opt-in adapter for the generic record, job and media state. Kof uses
+the same Data Access handlers and a MariaDB row for durable compare-and-set
+commits. One connection holds a database advisory lock per application and
+each state update checks that connection's ownership. A lost connection
+requires a restart and reacquisition. This is a single-server authority model
+for the integration increment. M4 owns database promotion and failover.
+
+A controlled migration owner applies
+[schema version 1](../../scripts/sql/enois-data-mariadb-v1.sql) in an isolated
+application database and inserts `(app_id, schema_version, revision, state_bytes)`
+with the intended `DATA_APP_ID`, `1`, `0`, and an empty blob. The runtime account
+needs `SELECT` and `UPDATE` on that table. The data node reads
+`DATA_MARIADB_HOST`, `DATA_MARIADB_PORT` (default `3306`),
+`DATA_MARIADB_DATABASE`, `DATA_MARIADB_USER`, `DATA_MARIADB_PASSWORD_FILE`
+(mode `0600`), and `DATA_MARIADB_CA_FILE`. The adapter requires verified TLS.
+[Connector/J TLS configuration](https://mariadb.com/docs/connectors/mariadb-connector-j/using-tls-ssl-with-mariadb-java-connector)
+
+Networked access in MariaDB mode requires native HTTPS. Configure
+`DATA_TLS_KEYSTORE_FILE` with a private `0600` PKCS#12 identity and
+`DATA_TLS_KEYSTORE_PASSWORD_FILE` with its private password file. Clients trust
+the service certificate or CA and continue to present their scoped grants.
+
+J6 sessions and post transactions have their own existing SQL schema and API
+contract. Their native implementation and parity tests are the next cutover
+prerequisite. [J7 delivery plan](../backend-migration/04-delivery-plan.md#j7-data-ownership-and-cutover)
+
 ## Refinements to the original image
 
 The image remains an ideation artifact. These written decisions refine its labels:

@@ -24,6 +24,9 @@
     <dependency>
       <groupId>io.grpc</groupId><artifactId>grpc-protobuf</artifactId><version>${grpc.version}</version><scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>org.mariadb.jdbc</groupId><artifactId>mariadb-java-client</artifactId><version>3.5.10</version><scope>runtime</scope>
+    </dependency>
   </dependencies>
   <build>
     <sourceDirectory>src/interop</sourceDirectory>

@@ -3,5 +3,6 @@ package internal.state;
 public interface StateStore extends AutoCloseable {
     StoreRead read();
     boolean comparePut(long revision, byte[] value);
+    default int jdbcConnections() { return 0; }
     void close();
 }
