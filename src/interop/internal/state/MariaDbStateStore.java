@@ -12,7 +12,7 @@ import java.sql.SQLException;
 import java.util.Properties;
 
 /** MariaDB I/O for the native data plane's record, job and media state. */
-public final class MariaDbStateStore implements StateStore {
+public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     private static final int MAX_STATE_BYTES = 48 * 1024 * 1024;
     private static final String LOCK_NAME = "SHA2(CONCAT('enois-data/', DATABASE(), '/', ?), 256)";
     private static final String OWNS_LOCK = "IS_USED_LOCK(" + LOCK_NAME + ") = CONNECTION_ID()";
@@ -112,6 +112,61 @@ public final class MariaDbStateStore implements StateStore {
         } catch (SQLException error) {
             close();
             throw new IllegalStateException("DATA_STATE: MariaDB commit failed; outcome may be unknown");
+        }
+    }
+
+    @Override
+    public synchronized EnoisSessionRow readEnoisSession(String storedToken) {
+        requireOpen();
+        try (var statement = connection.prepareStatement("""
+                SELECT CAST(UNIX_TIMESTAMP(s.expires_at) * 1000 AS SIGNED) AS expires_ms,
+                    s.revoked_at IS NOT NULL AS revoked, s.sanctions_only,
+                    COALESCE((SELECT type FROM user_sanctions
+                        WHERE user_id = s.user_id AND status = 'ACTIVE'
+                        ORDER BY created_at DESC LIMIT 1), '') AS sanction,
+                    COALESCE(u.id, '') AS profile_id, u.username, u.name, u.headline, u.email,
+                    u.email_verified_at IS NOT NULL AS email_verified,
+                    u.totp_enabled_at IS NOT NULL AS totp,
+                    u.email_otp_enabled_at IS NOT NULL AS email_otp,
+                    u.federated_second_factor_at IS NOT NULL AS federated_second_factor,
+                    COALESCE(c.password_usable, FALSE) AS has_password,
+                    u.onboarding_completed_at IS NOT NULL AS onboarding_completed
+                FROM auth_sessions s
+                LEFT JOIN users u ON u.id = s.user_id
+                LEFT JOIN user_credentials c ON c.user_id = s.user_id
+                WHERE s.token = ? AND BINARY s.token = BINARY ? AND
+                """ + OWNS_LOCK)) {
+            statement.setString(1, storedToken);
+            statement.setString(2, storedToken);
+            statement.setString(3, app);
+            try (var result = statement.executeQuery()) {
+                if (!result.next()) return EnoisSessionRow.missing();
+                return new EnoisSessionRow(true, result.getLong("expires_ms"), result.getBoolean("revoked"),
+                        result.getBoolean("sanctions_only"), result.getString("sanction"), result.getString("profile_id"),
+                        result.getString("username"), result.getString("name"), result.getString("headline"),
+                        result.getString("email"), result.getBoolean("email_verified"), result.getBoolean("totp"),
+                        result.getBoolean("email_otp"), result.getBoolean("federated_second_factor"),
+                        result.getBoolean("has_password"), result.getBoolean("onboarding_completed"));
+            }
+        } catch (SQLException error) {
+            throw new IllegalStateException("DATA_STATE: account session storage unavailable");
+        }
+    }
+
+    @Override
+    public synchronized EnoisLogoutRow logout(String scope, String key, String requestHash, String token,
+                                             String refreshToken) {
+        requireOpen();
+        try {
+            connection.setAutoCommit(false);
+            var result = EnoisLogoutSql.run(connection, scope, key, requestHash, token, refreshToken);
+            connection.commit();
+            connection.setAutoCommit(true);
+            return result;
+        } catch (SQLException error) {
+            try { connection.rollback(); } catch (SQLException ignored) { }
+            close();
+            throw new IllegalStateException("DATA_STATE: logout transaction failed; outcome may be unknown");
         }
     }
 

@@ -212,9 +212,15 @@ Networked access in MariaDB mode requires native HTTPS. Configure
 `DATA_TLS_KEYSTORE_PASSWORD_FILE` with its private password file. Clients trust
 the service certificate or CA and continue to present their scoped grants.
 
-J6 sessions and post transactions have their own existing SQL schema and API
-contract. Their native implementation and parity tests are the next cutover
-prerequisite. [J7 delivery plan](../backend-migration/04-delivery-plan.md#j7-data-ownership-and-cutover)
+With `DATA_APP_ID=enois-backend`, native Data Access accepts version 1 session
+lookup and logout through `/internal/data/v1`. Both require a current trusted
+replica grant. The same MariaDB connection owns the workload fence, reads
+existing sessions, and commits logout revocation with its durable replay record.
+That profile additionally needs read access to `auth_sessions`, `users`,
+`user_credentials`, `user_sanctions`, and `idempotency_keys`, update access to
+`auth_sessions`, and insert access to `idempotency_keys`. The browser readiness
+route stays unavailable while the remaining J6 operations are being ported.
+[J7 delivery plan](../backend-migration/04-delivery-plan.md#j7-data-ownership-and-cutover)
 
 ## Refinements to the original image
 

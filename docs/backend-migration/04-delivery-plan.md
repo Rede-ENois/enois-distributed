@@ -85,8 +85,11 @@ visibility and enrichment. Post publication resolves the user, checks panic
 mode, and commits the post, replay record and outbox together. Session routes
 resolve and rotate the existing tokens and preserve the repeated `Set-Cookie`
 headers. The native adapter's generic `/v1/apps/` operations exercise storage and
-task recovery. Browser parity uses the business schema and its own SQL
-operations. [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
+task recovery. Native session lookup and logout use the existing identity and
+idempotency tables. The browser readiness route stays unavailable until native
+login, verification, refresh, and post operations pass the same contract.
+[Native verification](05-validation-and-transition.md#native-data-access-rehearsal) ·
+[Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
 [Replica compatibility contract](03-integration-contracts.md#java-integration-slice)
 
 ## Detailed inventory required by J0

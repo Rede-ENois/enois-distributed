@@ -26,6 +26,8 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 
 public final class DataHttpListener implements AutoCloseable {
+    private static final Set<String> DATA_RESPONSE_HEADERS =
+            Set.of("content-range", "accept-ranges", "x-enois-data-protocol");
     private final InetSocketAddress address;
     private final DataHttpHandler handler;
     private final SSLContext tls;
@@ -93,6 +95,8 @@ public final class DataHttpListener implements AutoCloseable {
                 return;
             }
             String path = exchange.getRequestURI().getRawPath();
+            boolean logout = path.equals("/internal/data/v1/browser/logout");
+            boolean accountSession = logout || path.equals("/internal/data/v1/session");
             if (exchange.getRequestURI().getRawQuery() != null) path += "?" + exchange.getRequestURI().getRawQuery();
             HttpResponse response;
             try {
@@ -102,6 +106,13 @@ public final class DataHttpListener implements AutoCloseable {
                         request.addHeaders(Header.newBuilder().setName(name).setValue(value));
                     }
                 }
+                if (accountSession) {
+                    copySingleHeader(exchange, request, "X-Session-Token");
+                    if (logout) {
+                        copySingleHeader(exchange, request, "X-Enois-Refresh-Token");
+                        copySingleHeader(exchange, request, "Idempotency-Key");
+                    }
+                }
                 response = HttpResponse.parseFrom(handler.handle(request.build().toByteArray()));
             } catch (IllegalArgumentException error) {
                 response = HttpFrames.response(413, "invalid or oversized data request\n");
@@ -109,14 +120,23 @@ public final class DataHttpListener implements AutoCloseable {
                 response = HttpFrames.response(500, "data API internal failure\n");
             }
             for (var header : response.getHeadersList()) {
-                if (Set.of("content-range", "accept-ranges").contains(header.getName().toLowerCase(Locale.ROOT))) {
+                var name = header.getName().toLowerCase(Locale.ROOT);
+                if (DATA_RESPONSE_HEADERS.contains(name)) {
                     exchange.getResponseHeaders().set(header.getName(), header.getValue());
+                } else if (logout && name.equals("set-cookie")) {
+                    exchange.getResponseHeaders().add(header.getName(), header.getValue());
                 }
             }
             HttpFrames.send(exchange, response);
         } finally {
             if (slot) admitted.release();
         }
+    }
+
+    private static void copySingleHeader(HttpExchange exchange, application.protocol.HttpRequest.Builder target,
+                                         String name) {
+        var values = exchange.getRequestHeaders().getOrDefault(name, List.of());
+        if (values.size() == 1) target.addHeaders(Header.newBuilder().setName(name).setValue(values.getFirst()));
     }
 
     public synchronized int port() { return server == null ? address.getPort() : server.getAddress().getPort(); }
