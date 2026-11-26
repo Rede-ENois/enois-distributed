@@ -1,7 +1,10 @@
 # 02 — Target structure and ownership
 
-Status: proposed Java integration structure. Existing platform behavior is
-identified explicitly; the Java split and credential handoff require implementation.
+The [J6 development architecture](https://github.com/foxxocloud/enois-distributed-deploy/blob/main/docs/j6-architecture.md)
+shows the services and connections used in acceptance. This document records
+the original integration proposal.
+The [J7 cutover](04-delivery-plan.md#j7-data-ownership-and-cutover) places the
+authoritative Data Access API in native `enois-data`.
 
 ## Process composition
 

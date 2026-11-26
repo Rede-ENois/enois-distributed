@@ -1,9 +1,8 @@
 # 05 — Validation and transition requirements
 
-Status: future acceptance plan. No application build, runtime integration test,
-load test, deployment, migration, or infrastructure action was executed for this
-documentation task. Existing test suites cited here are starting points whose
-behavior must be rerun and extended during implementation.
+The local process tests below provide evidence for specific contracts. J8
+acceptance requires the full matrix against the representative staging release,
+including the operator-reviewed ownership transition and rollback.
 
 ## Acceptance evidence
 
@@ -23,6 +22,32 @@ a JDK, etcd, and the platform runtime. Run it with `--help` for the arguments.
 The H2 test uses the real Java storage code and has no SQL listener. MariaDB
 11.4, replica network-denial rules, a production-compatible proxy, and a
 browser running the real frontend remain staging acceptance checks.
+
+### Native Data Access rehearsal
+
+`scripts/test-native-mariadb.py` starts a disposable MariaDB instance and the
+packaged native `enois-data`. Both connections use verified TLS. The fixture
+creates the columns used by version 1 account session lookup and logout, runs
+the HTTP contract with scoped replica grants, and restores a single-transaction
+SQL dump to a second disposable schema.
+
+```sh
+python3 scripts/test-native-mariadb.py --runtime target/enois
+```
+
+The test checks revoked and expired sessions, sanctions, access and refresh
+revocation, all three clearing cookies, compatibility with the Java logout
+replay row, and rollback of revocation when the replay insert fails. After
+restore it verifies the committed logout replay and stale workload fence.
+It requires `mariadb-install-db`, `mariadbd`, `mariadb`, `mariadb-dump` and
+`openssl` on the local test machine.
+
+This rehearsal uses synthetic data. J8 still needs a representative restore,
+legacy identity and task transition, a compatible Java release rollback,
+and measured release thresholds. Native browser readiness stays gated on J6
+contract parity.
+
+### Staging matrix
 
 Run implementation verification in isolated staging with the actual Java API,
 MariaDB adapter, gateway, agents and trusted data services. Two trusted Java

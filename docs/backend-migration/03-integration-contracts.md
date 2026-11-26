@@ -20,14 +20,16 @@ the semantics required for future integration.
   `WORKER_JAVA_TLS_CERT_SHA256` pins the listener's leaf certificate.
   Health reports require the expected assignment version from `/readyz`,
   which checks the authorized Java data API over HTTPS.
-- On a dedicated frontend TLS ingress, set `GATEWAY_JAVA_FRONTEND=true`
-  with `GATEWAY_HTTP_HOST=127.0.0.1` or `::1`. The allowlist currently
+- For frontend routing, set `GATEWAY_JAVA_FRONTEND=true` with
+  `GATEWAY_HTTP_HOST=127.0.0.1` or `::1`. With Cloudflare Tunnel, a native
+  `cloudflared` connector on the gateway host forwards HTTP to this loopback
+  listener. Cloudflare serves browser HTTPS. The allowlist currently
   serves login, second-factor verification, refresh, logout, session lookup,
   post readback, and publication under `/api` and the corresponding v1
   aliases. These routes carry session and CORS
   headers. Publication requires CSRF for browser-cookie writes and
   preserves the idempotency key. The generic `/apps` path
-  reserves the `enois-backend` ID for this dedicated ingress.
+  reserves the `enois-backend` ID for the frontend API routes.
 - The data component uses the existing CP access lease wire format and
   verifies its HMAC with the trusted data key. API v1 currently supports
   authorized readiness, browser session operations, session lookup, post readback and a private
@@ -37,9 +39,9 @@ the semantics required for future integration.
 - For session writes, the gateway discards inbound `X-Enois-*` headers and
   supplies the TCP peer address. The assigned worker authenticates that
   address to Java using the current data grant and the pinned HTTPS listener.
-  The local test ingress represents a single peer. A production reverse proxy
-  needs an authenticated client-address handoff before IP-based controls can
-  distinguish users behind the proxy.
+  The gateway sees the cloudflared connector's loopback address. IP-based
+  controls need an authenticated client-address handoff to distinguish visitors
+  behind the connector.
 
 The socket sends a single bounded frame on connect. The first four bytes
 are `ENJ1`. The fields are the app ID, app version, artifact SHA-256,

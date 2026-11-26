@@ -1,21 +1,43 @@
 import box.Environment
 import internal.data_access.DataNode
 import internal.data_access.DataNodeShutdown
+import internal.state.StateStore
+import internal.state.JournalStateStore
+import internal.state.MariaDbStateStore
 import java.lang.Runtime
 import java.lang.Thread
 import java.lang.Runnable
 main(args: String[]) {
     if (args.length == 1 && args[0] == "--help") {
-        println("Usage: enois-data (DATA_KEY_FILE and DATA_OPERATOR_TOKEN_FILE required; DATA_DIR=var/data, DATA_APP_ID=demo, DATA_PORT=8090)")
+        println("Usage: enois-data (DATA_KEY_FILE and DATA_OPERATOR_TOKEN_FILE required; DATA_STORE=journal or mariadb, DATA_APP_ID=demo, DATA_PORT=8090)")
         return
     }
     if (args.length != 0) { throw "DATA_INPUT: use enois-data --help" }
-    var node = DataNode(Environment.text("DATA_HOST", "127.0.0.1"), Environment.number("DATA_PORT", 8090, 0, 65535),
-        Environment.text("DATA_DIR", "var/data"), Environment.text("DATA_APP_ID", "demo"),
-        Environment.text("DATA_KEY_FILE", ""), Environment.text("DATA_OPERATOR_TOKEN_FILE", ""),
-        Environment.number("DATA_ATTEMPT_LEASE_MS", 1500, 500, 30000) as Long, Environment.number("DATA_MAX_JOBS", 128, 1, 128))
+    var app = Environment.text("DATA_APP_ID", "demo")
+    var host = Environment.text("DATA_HOST", "127.0.0.1")
+    var port = Environment.number("DATA_PORT", 8090, 0, 65535)
+    var lease = Environment.number("DATA_ATTEMPT_LEASE_MS", 1500, 500, 30000) as Long
+    var maxJobs = Environment.number("DATA_MAX_JOBS", 128, 1, 128)
+    var kind = Environment.text("DATA_STORE", "journal")
+    var keyStore = Environment.text("DATA_TLS_KEYSTORE_FILE", "")
+    var tlsPassword = Environment.text("DATA_TLS_KEYSTORE_PASSWORD_FILE", "")
+    if ((keyStore == "") != (tlsPassword == "")) { throw "DATA_INPUT: configure both Data Access TLS files" }
+    if (kind == "mariadb" && host != "127.0.0.1" && host != "::1" && keyStore == "") {
+        throw "DATA_INPUT: networked MariaDB-backed Data Access requires HTTPS"
+    }
+    var node = DataNode(host, port, openStore(kind, app), app, Environment.text("DATA_KEY_FILE", ""),
+        Environment.text("DATA_OPERATOR_TOKEN_FILE", ""), lease, maxJobs, keyStore, tlsPassword)
     try {
         Runtime.getRuntime().addShutdownHook(new Thread(DataNodeShutdown(node) as Runnable))
         node.run()
     } finally { node.close() }
+}
+
+StateStore openStore(String kind, String app) {
+    if (kind == "journal") { return new JournalStateStore(Environment.text("DATA_DIR", "var/data")) as StateStore }
+    if (kind != "mariadb") { throw "DATA_INPUT: DATA_STORE must be journal or mariadb" }
+    return new MariaDbStateStore(Environment.text("DATA_MARIADB_HOST", ""),
+        Environment.number("DATA_MARIADB_PORT", 3306, 1, 65535), Environment.text("DATA_MARIADB_DATABASE", ""),
+        Environment.text("DATA_MARIADB_USER", ""), Environment.text("DATA_MARIADB_PASSWORD_FILE", ""),
+        Environment.text("DATA_MARIADB_CA_FILE", ""), app) as StateStore
 }
