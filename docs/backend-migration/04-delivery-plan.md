@@ -92,6 +92,11 @@ login, verification, refresh, and post operations pass the same contract.
 [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
 [Replica compatibility contract](03-integration-contracts.md#java-integration-slice)
 
+The first J6 browser test used existing accounts. The development compatibility
+update extends it with signup, challenge issuance, and email confirmation and
+resend. Native `enois-data` needs those same operations before a cutover with
+signup enabled.
+
 ## Detailed inventory required by J0
 
 The initial source review found the important boundaries but does not cover all

@@ -131,7 +131,14 @@ public final class WorkerApplication implements AutoCloseable {
     }
 
     private HttpRequest signIngress(HttpRequest request) {
-        if (!request.getPath().startsWith("/auth/") || !request.getMethod().equals("POST")) return request;
+        String path = request.getPath();
+        int query = path.indexOf('?');
+        if (query >= 0) path = path.substring(0, query);
+        String method = request.getMethod();
+        boolean authWrite = method.equals("POST") && path.startsWith("/auth/");
+        boolean signupRead = (method.equals("GET") || method.equals("HEAD"))
+            && (path.equals("/auth/config") || path.equals("/auth/signup-challenge"));
+        if (!authWrite && !signupRead) return request;
         var ip = request.getHeadersList().stream()
             .filter(header -> header.getName().equalsIgnoreCase("X-Enois-Client-IP"))
             .findFirst();

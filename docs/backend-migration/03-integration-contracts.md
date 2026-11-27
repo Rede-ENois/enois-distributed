@@ -25,10 +25,11 @@ the semantics required for future integration.
   `cloudflared` connector on the gateway host forwards HTTP to this loopback
   listener. Cloudflare serves browser HTTPS. The allowlist currently
   serves login, second-factor verification, refresh, logout, session lookup,
-  post readback, and publication under `/api` and the corresponding v1
-  aliases. These routes carry session and CORS
-  headers. Publication requires CSRF for browser-cookie writes and
-  preserves the idempotency key. The generic `/apps` path
+  registration, email confirmation and resend, post readback, and publication
+  under `/api` and the corresponding v1 aliases. Registration also exposes
+  `GET /auth/config` and `GET /auth/signup-challenge`. These routes carry
+  session and CORS headers. Browser-cookie writes require CSRF, and signup
+  and publication preserve the idempotency key. The generic `/apps` path
   reserves the `enois-backend` ID for the frontend API routes.
 - The data component uses the existing CP access lease wire format and
   verifies its HMAC with the trusted data key. API v1 currently supports
@@ -36,9 +37,14 @@ the semantics required for future integration.
   publication command with the existing durable idempotency scope. Update both
   gateway and worker for the extended HTTP allowlist. Existing generic data
   clients keep their original header set.
-- For session writes, the gateway discards inbound `X-Enois-*` headers and
-  supplies the TCP peer address. The assigned worker authenticates that
-  address to Java using the current data grant and the pinned HTTPS listener.
+- In the development Java compatibility deployment, the replica forwards
+  signup and email verification to the same private Data Access API as login.
+  The data owner applies the existing signup guards and sends mail over SMTP.
+  The native data cutover needs equivalent registration and verification
+  operations before it can own the same public routes.
+- For session writes and signup reads, the gateway discards inbound `X-Enois-*`
+  headers and supplies the TCP peer address. The assigned worker authenticates
+  that address to Java using the current data grant and the pinned HTTPS listener.
   The gateway sees the cloudflared connector's loopback address. IP-based
   controls need an authenticated client-address handoff to distinguish visitors
   behind the connector.

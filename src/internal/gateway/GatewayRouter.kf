@@ -56,7 +56,9 @@ class GatewayRouter implements GatewayHttpHandler {
         var route = this.pathOnly(path)
         if (!this.javaFrontend || !route.startsWith("/api/")) { return false }
         route = this.applicationPath(route)
-        if (route == "/auth/me" || this.browserWrite(route)) { return true }
+        if (route == "/auth/me" || route == "/auth/config" || route == "/auth/signup-challenge" || this.browserWrite(route)) {
+            return true
+        }
         var prefix = "/feed/posts/"
         if (!route.startsWith(prefix)) { return false }
         var post = route.substring(prefix.length)
@@ -70,7 +72,8 @@ class GatewayRouter implements GatewayHttpHandler {
 
     private Bool browserWrite(String path) {
         return path == "/feed/posts" || path == "/auth/login" || path == "/auth/2fa/verify" ||
-            path == "/auth/refresh" || path == "/auth/logout"
+            path == "/auth/refresh" || path == "/auth/logout" || path == "/auth/signup" ||
+            path == "/auth/email/verify" || path == "/auth/email/resend"
     }
 
     public Byte[] handle(Byte[] bytes) {
