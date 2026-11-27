@@ -87,10 +87,10 @@ visibility and enrichment. Post publication resolves the user, checks panic
 mode, and commits the post, replay record and outbox together. Session routes
 resolve and rotate the existing tokens and preserve the repeated `Set-Cookie`
 headers. The native adapter's generic `/v1/apps/` operations exercise storage and
-task recovery. Native session lookup, refresh rotation and logout use the
-existing identity and idempotency tables. The browser readiness route stays
-unavailable until native login, second-factor verification, registration and
-post operations pass the same contract.
+task recovery. Native session lookup, refresh rotation, logout and verification
+of existing second-factor challenges use the current MariaDB identity and
+idempotency tables. Browser readiness remains gated on native login and
+challenge issuance, registration and post parity.
 [Native verification](05-validation-and-transition.md#native-data-access-rehearsal) ·
 [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
 [Replica compatibility contract](03-integration-contracts.md#java-integration-slice)

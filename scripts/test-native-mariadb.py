@@ -24,6 +24,8 @@ APP = "enois-backend"
 SESSION = "/internal/data/v1/session"
 LOGOUT = "/internal/data/v1/browser/logout"
 REFRESH = "/internal/data/v1/browser/refresh"
+SECOND_FACTOR = "/internal/data/v1/browser/verify"
+ENCRYPTED_TOTP_FIXTURE = "AAAAAAAAAAAAAAAAieIaeQouKThAF/aH67zXSTUlWY5w6GgilvvG2iRJf9/HSGavOOhqvTsjWJQYuAOC"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -82,10 +84,10 @@ def varint(number):
     return bytes(encoded) + bytes([number])
 
 
-def grant(key, *, audience="data", app=APP, role=1, epoch=1, draining=0, expired=False, node="replica-fixture"):
+def grant(key, *, audience="data", app=APP, role=1, epoch=1, trusted=1, draining=0, expired=False, node="replica-fixture"):
     issued = time.time_ns() // 1_000_000 - (60_000 if expired else 0)
     strings = {1: audience, 2: node, 3: f"session-{epoch}", 4: app}
-    numbers = {5: role, 7: 1, 8: 1, 9: draining, 10: epoch, 11: 1, 12: 1, 13: issued, 14: issued + 45_000}
+    numbers = {5: role, 7: 1, 8: trusted, 9: draining, 10: epoch, 11: 1, 12: 1, 13: issued, 14: issued + 45_000}
     payload = b"".join(varint(field << 3 | 2) + varint(len(value)) + value.encode() for field, value in strings.items())
     payload += b"".join(varint(field << 3) + varint(value) for field, value in numbers.items())
     proof = hmac.digest(key, payload, "sha256")
@@ -105,8 +107,28 @@ def fixture_schema(token_hash, legacy_token):
     CREATE TABLE auth_sessions (
       token VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci PRIMARY KEY,
       user_id VARCHAR(255), expires_at TIMESTAMP, revoked_at TIMESTAMP NULL, sanctions_only BOOLEAN,
-      refresh_token VARCHAR(255) UNIQUE, refresh_expires_at TIMESTAMP NULL,
+      refresh_token VARCHAR(255) UNIQUE, refresh_expires_at TIMESTAMP NULL, ip VARCHAR(64),
+      sanctions_expires_at TIMESTAMP NULL,
       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB;
+    CREATE TABLE blocked_ips (ip VARCHAR(64) PRIMARY KEY) ENGINE=InnoDB;
+    CREATE TABLE two_factor_challenges (
+      id VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255), method VARCHAR(16), code_hash VARCHAR(255),
+      attempts INT NOT NULL DEFAULT 0, expires_at TIMESTAMP NOT NULL, consumed_at TIMESTAMP NULL
+    ) ENGINE=InnoDB;
+    CREATE TABLE user_two_factor_secrets (
+      user_id VARCHAR(255) PRIMARY KEY, totp_secret_encrypted VARCHAR(512), totp_last_step BIGINT
+    ) ENGINE=InnoDB;
+    CREATE TABLE two_factor_backup_codes (
+      code_hash VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255), used_at TIMESTAMP NULL
+    ) ENGINE=InnoDB;
+    CREATE TABLE known_devices (
+      id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(64), fingerprint VARCHAR(128), first_seen_at TIMESTAMP
+    ) ENGINE=InnoDB;
+    CREATE TABLE notifications (
+      id VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255), kind VARCHAR(64), actor_id VARCHAR(255),
+      title VARCHAR(500), body VARCHAR(2000), href VARCHAR(500), cta_label VARCHAR(255),
+      is_read BOOLEAN, created_at TIMESTAMP
     ) ENGINE=InnoDB;
     CREATE TABLE idempotency_keys (
       id BIGINT AUTO_INCREMENT PRIMARY KEY, user_id VARCHAR(255) NOT NULL, method VARCHAR(16) NOT NULL,
@@ -146,8 +168,10 @@ def verify(runtime, root):
     session_hash = hashlib.sha256(session.encode()).hexdigest()
     legacy = "Legacy_" + secrets.token_urlsafe()
     key_file = private_file(root / "signing", signing_key)
+    # AES-GCM vector under an all-zero test key, in the legacy IV + ciphertext + tag format.
+    factor_key = private_file(root / "factor-key", base64.b64encode(bytes(32)).decode())
     env = {**os.environ, "DATA_APP_ID": APP, "DATA_STORE": "mariadb", "DATA_HOST": "127.0.0.1",
-           "DATA_PORT": str(api), "DATA_KEY_FILE": str(key_file),
+           "DATA_PORT": str(api), "DATA_KEY_FILE": str(key_file), "DATA_ENOIS_ENCRYPTION_KEY_FILE": str(factor_key),
            "DATA_OPERATOR_TOKEN_FILE": str(private_file(root / "operator", operator)),
            "DATA_MARIADB_HOST": "127.0.0.1", "DATA_MARIADB_PORT": str(db),
            "DATA_MARIADB_DATABASE": "fixture", "DATA_MARIADB_USER": "fixture_native",
@@ -172,7 +196,7 @@ def verify(runtime, root):
         with reply:
             acceptable = status if isinstance(status, tuple) else (status,)
             assert reply.code in acceptable, f"{path} returned {reply.code}, expected {status}"
-            if path in (SESSION, LOGOUT, REFRESH):
+            if path in (SESSION, LOGOUT, REFRESH, SECOND_FACTOR):
                 assert reply.headers.get("X-Enois-Data-Protocol") == "1", "missing protocol header"
                 assert reply.headers.get("Cache-Control") == "no-store", "missing no-store"
             if path == LOGOUT and status in (200, 400, 409):
@@ -180,7 +204,7 @@ def verify(runtime, root):
                 assert [cookie.split("=")[0] for cookie in cleared] == [
                     "enois_session", "enois_refresh", "enois_2fa_challenge"]
                 assert all("Max-Age=0" in cookie and "Secure" in cookie and "HttpOnly" in cookie for cookie in cleared)
-            if path == REFRESH and cookies is not None:
+            if path in (REFRESH, SECOND_FACTOR) and cookies is not None:
                 cookies.extend(reply.headers.get_all("Set-Cookie") or [])
             return reply.read()
 
@@ -193,6 +217,34 @@ def verify(runtime, root):
         sql("INSERT INTO fixture.auth_sessions (token, user_id, expires_at, revoked_at, sanctions_only, refresh_token) VALUES "
             f"('{token_hash}', 'fixture-user', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR), NULL, FALSE, {refresh_value})")
         return token_hash
+
+    def add_challenge(code=None, *, method="EMAIL", expiry="DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 5 MINUTE)", database="fixture"):
+        challenge = "2fa_" + secrets.token_hex(16)
+        stored = "NULL" if code is None else "'" + hashlib.sha256(code.encode()).hexdigest() + "'"
+        sql(f"INSERT INTO {database}.two_factor_challenges (id, user_id, method, code_hash, expires_at) "
+            f"VALUES ('{challenge}', 'fixture-user', '{method}', {stored}, {expiry})")
+        return challenge
+
+    address = "192.0.2.12"
+    factor_headers = {"X-Enois-Client-IP": address, "X-Device-Fingerprint": "isolated-browser"}
+
+    def verify_factor(challenge, code, status, credential, *, headers=factor_headers, cookies=None):
+        return json.loads(request(SECOND_FACTOR, status, credential=credential, method="POST",
+                                  body=json.dumps({"challengeId": challenge, "code": code}).encode(),
+                                  extra_headers=headers, cookies=cookies))
+
+    def parsed_cookies(values):
+        result = SimpleCookie()
+        for value in values:
+            result.load(value)
+        return result
+
+    def factor_permissions(database):
+        return (f"GRANT UPDATE ON {database}.two_factor_challenges TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT UPDATE ON {database}.user_two_factor_secrets TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT UPDATE ON {database}.two_factor_backup_codes TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT ON {database}.known_devices TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT ON {database}.notifications TO 'fixture_native'@'127.0.0.1';")
 
     database = ["mariadbd", "--no-defaults", f"--datadir={root / 'db'}", f"--socket={socket_path}",
                 f"--pid-file={root / 'db.pid'}", f"--port={db}", "--bind-address=127.0.0.1",
@@ -216,7 +268,7 @@ def verify(runtime, root):
             + "GRANT SELECT, UPDATE ON fixture.enois_data_state TO 'fixture_native'@'127.0.0.1';"
             + "GRANT INSERT, UPDATE ON fixture.auth_sessions TO 'fixture_native'@'127.0.0.1';"
             + "GRANT INSERT ON fixture.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
-            + "GRANT SELECT ON fixture.* TO 'fixture_native'@'127.0.0.1';")
+            + "GRANT SELECT ON fixture.* TO 'fixture_native'@'127.0.0.1';" + factor_permissions("fixture"))
         logout_session, logout_refresh, refresh_session, rollback_session = (secrets.token_urlsafe() for _ in range(4))
         add_session(logout_session)
         add_session(refresh_session, logout_refresh)
@@ -307,6 +359,73 @@ def verify(runtime, root):
             new_refresh_hash = hashlib.sha256(new_refresh.encode()).hexdigest()
             assert sql(f"SELECT revoked_at IS NOT NULL FROM fixture.auth_sessions WHERE token='{prior_hash}'").strip() == b"1"
             assert sql(f"SELECT refresh_token FROM fixture.auth_sessions WHERE token='{new_hash}'").strip() == new_refresh_hash.encode()
+
+            code = f"{secrets.randbelow(1_000_000):06}"
+            email_challenge = add_challenge(code)
+            untrusted = grant(key_file.read_bytes(), trusted=0, epoch=4, node="untrusted-replica")
+            assert verify_factor(email_challenge, code, 401, untrusted)["code"] == "DATA_AUTH"
+            assert verify_factor(email_challenge, code, 503, newer, headers={})["code"] == "INGRESS_CONTEXT_REQUIRED"
+            sql(f"INSERT INTO fixture.blocked_ips VALUES ('{address}')")
+            assert verify_factor(email_challenge, code, 403, newer)["code"] == "IP_BLOCKED"
+            sql("DELETE FROM fixture.blocked_ips")
+            assert verify_factor(email_challenge.upper(), code, 404, newer)["code"] == "TWO_FACTOR_CHALLENGE_NOT_FOUND"
+            expired = add_challenge(code, expiry="DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 SECOND)")
+            assert verify_factor(expired, code, 410, newer)["code"] == "TWO_FACTOR_CHALLENGE_EXPIRED"
+            bounded = add_challenge(code)
+            for _ in range(5):
+                assert verify_factor(bounded, "incorrect", 400, newer)["code"] == "INVALID_TWO_FACTOR_CODE"
+            assert verify_factor(bounded, code, 429, newer)["code"] == "TOO_MANY_ATTEMPTS"
+            assert sql(f"SELECT attempts FROM fixture.two_factor_challenges WHERE id='{bounded}'").strip() == b"5"
+
+            factor_cookies = ([], [])
+            with ThreadPoolExecutor(max_workers=2) as replicas:
+                outcomes = [replicas.submit(verify_factor, email_challenge, code, (200, 409), workload, cookies=values)
+                            for workload, values in zip((newer, second_replica), factor_cookies)]
+                signins = [outcome.result() for outcome in outcomes]
+            assert sum(signin.get("accessScope") == "FULL" for signin in signins) == 1
+            assert sum(signin.get("code") == "TWO_FACTOR_CHALLENGE_ALREADY_USED" for signin in signins) == 1
+            entered, = [values for values in factor_cookies if values]
+            assert len(entered) == 3
+            factor_tokens = parsed_cookies(entered)
+            assert all(cookie["secure"] and cookie["httponly"] for cookie in factor_tokens.values())
+            assert "token" not in signins[0] and "token" not in signins[1]
+            verified_access = factor_tokens["enois_session"].value
+            assert json.loads(request(SESSION, 200, verified_access, second_replica)) == expected
+            verified_hash = hashlib.sha256(verified_access.encode()).hexdigest()
+            assert sql(f"SELECT ip FROM fixture.auth_sessions WHERE token='{verified_hash}'").strip() == address.encode()
+
+            sql(f"INSERT INTO fixture.user_two_factor_secrets VALUES ('fixture-user', '{ENCRYPTED_TOTP_FIXTURE}', NULL)")
+            counter = time.time_ns() // 30_000_000_000
+            digest = hmac.digest(b"12345678901234567890", counter.to_bytes(8, "big"), "sha1")
+            offset = digest[-1] & 15
+            totp_code = f"{(int.from_bytes(digest[offset:offset+4], 'big') & 0x7fffffff) % 1_000_000:06}"
+            assert verify_factor(add_challenge(method="TOTP"), totp_code, 200, newer)["accessScope"] == "FULL"
+            assert verify_factor(add_challenge(method="TOTP"), totp_code, 400, second_replica)["code"] == "INVALID_TWO_FACTOR_CODE"
+            assert sql("SELECT totp_last_step FROM fixture.user_two_factor_secrets").strip() == str(counter).encode()
+
+            sql("UPDATE fixture.user_two_factor_secrets SET totp_secret_encrypted='unreadable'")
+            unreadable = add_challenge(method="TOTP")
+            assert verify_factor(unreadable, "incorrect", 409, newer)["code"] == "TWO_FACTOR_SECRET_UNREADABLE"
+            recovery = secrets.token_hex(10).upper()
+            recovery_hash = hashlib.sha256(recovery.encode()).hexdigest()
+            sql(f"INSERT INTO fixture.two_factor_backup_codes VALUES ('{recovery_hash}', 'fixture-user', NULL)")
+            assert verify_factor(unreadable, recovery.lower(), 200, newer)["accessScope"] == "FULL"
+            assert verify_factor(add_challenge(method="TOTP"), recovery, 409, newer)["code"] == "TWO_FACTOR_SECRET_UNREADABLE"
+            assert sql("SELECT COUNT(*) FROM fixture.known_devices").strip() == b"1"
+            assert sql("SELECT COUNT(*) FROM fixture.notifications WHERE kind='SEGURANCA'").strip() == b"1"
+
+            sql("INSERT INTO fixture.user_sanctions VALUES ('s3', 'fixture-user', 'SUSPENDED', 'ACTIVE', CURRENT_TIMESTAMP)")
+            restricted = []
+            assert verify_factor(add_challenge(code), code, 200, newer, cookies=restricted)["accessScope"] == "SANCTIONS_ONLY"
+            restricted_tokens = parsed_cookies(restricted)
+            assert restricted_tokens["enois_refresh"]["max-age"] == "0"
+            restricted_hash = hashlib.sha256(restricted_tokens["enois_session"].value.encode()).hexdigest()
+            assert sql("SELECT sanctions_only AND refresh_token IS NULL AND sanctions_expires_at IS NOT NULL "
+                       f"FROM fixture.auth_sessions WHERE token='{restricted_hash}'").strip() == b"1"
+            sql("UPDATE fixture.user_sanctions SET type='BAN' WHERE id='s3'")
+            assert verify_factor(add_challenge(code), code, 403, newer)["code"] == "ACCOUNT_BANNED"
+            sql("UPDATE fixture.user_sanctions SET status='REVOKED' WHERE id='s3'")
+
             request(LOGOUT, 401, logout_session, operator, method="POST")
             request(LOGOUT, 400, logout_session, newer, method="POST")
             request(SESSION, 200, logout_session, newer)
@@ -344,7 +463,7 @@ def verify(runtime, root):
             sql("GRANT SELECT, UPDATE ON restored.enois_data_state TO 'fixture_native'@'127.0.0.1';"
                 "GRANT INSERT, UPDATE ON restored.auth_sessions TO 'fixture_native'@'127.0.0.1';"
                 "GRANT INSERT ON restored.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
-                "GRANT SELECT ON restored.* TO 'fixture_native'@'127.0.0.1';")
+                "GRANT SELECT ON restored.* TO 'fixture_native'@'127.0.0.1';" + factor_permissions("restored"))
         started = time.monotonic()
         with process(launch, restore_log, {**env, "DATA_MARIADB_DATABASE": "restored"}) as restored:
             wait(lambda: request("/healthz", 200), restored, "restored native data", restore_log)
@@ -358,11 +477,24 @@ def verify(runtime, root):
             assert json.loads(request(LOGOUT, 200, logout_session, newer, method="POST",
                                       extra_headers=logout_headers)) == expected_logout
             assert json.loads(request(SESSION, 200, new_access, second_replica)) == expected
+            assert json.loads(request(SESSION, 200, verified_access, second_replica)) == expected
+            assert verify_factor(email_challenge, code, 409, newer)["code"] == "TWO_FACTOR_CHALLENGE_ALREADY_USED"
             sql("CREATE TRIGGER restored.refresh_failure BEFORE INSERT ON restored.auth_sessions FOR EACH ROW "
                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
             request(REFRESH, 503, credential=newer, method="POST", extra_headers={"X-Enois-Refresh-Token": new_refresh})
             assert sql(f"SELECT revoked_at IS NULL FROM restored.auth_sessions WHERE token='{new_hash}'").strip() == b"1"
-            print("Restored session rotation, logout replay, record, thumbnail intent and stale-grant fence "
+        with process(launch, restore_log, {**env, "DATA_MARIADB_DATABASE": "restored"}) as restored:
+            wait(lambda: request("/healthz", 200), restored, "second-factor rollback", restore_log)
+            rollback_code = secrets.token_hex(10).upper()
+            rollback_code_hash = hashlib.sha256(rollback_code.encode()).hexdigest()
+            sql(f"INSERT INTO restored.two_factor_backup_codes VALUES ('{rollback_code_hash}', 'fixture-user', NULL)")
+            rollback_factor = add_challenge(method="TOTP", database="restored")
+            assert verify_factor(rollback_factor, rollback_code, 503, newer)["code"] == "DATA_UNAVAILABLE"
+            assert sql("SELECT attempts = 1 AND consumed_at IS NULL FROM restored.two_factor_challenges "
+                       f"WHERE id='{rollback_factor}'").strip() == b"1"
+            assert sql("SELECT used_at IS NULL FROM restored.two_factor_backup_codes "
+                       f"WHERE code_hash='{rollback_code_hash}'").strip() == b"1"
+            print("Restored session rotation, second-factor consumption, logout replay, record, thumbnail intent and stale-grant fence "
                   f"in {time.monotonic() - started:.2f}s")
 
 

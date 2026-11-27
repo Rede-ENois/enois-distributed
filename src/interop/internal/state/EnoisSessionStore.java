@@ -7,6 +7,7 @@ public interface EnoisSessionStore {
     boolean rotateEnoisRefresh(String storedRefresh, EnoisSessionRow prior, String accessHash,
                                String refreshHash, long now, long expiresAt, long refreshExpiresAt);
     EnoisLogoutRow logout(String scope, String key, String requestHash, String token, String refreshToken);
+    EnoisSecondFactorStore secondFactor();
 
     static boolean supports(StateStore store) {
         return store instanceof EnoisSessionStore;

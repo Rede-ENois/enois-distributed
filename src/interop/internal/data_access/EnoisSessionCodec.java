@@ -11,10 +11,13 @@ import com.google.gson.Strictness;
 import com.google.protobuf.ByteString;
 import internal.runtime.Artifacts;
 import internal.state.EnoisSessionRow;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
 import java.util.Map;
 
 public final class EnoisSessionCodec {
@@ -48,18 +51,70 @@ public final class EnoisSessionCodec {
         }
     }
 
-    public static byte[] refreshResponse(EnoisSessionRow row, boolean twoFactor, String access, String refresh,
+    public static EnoisSecondFactorInput secondFactorInput(HttpRequest request) {
+        if (!request.getBody().isValidUtf8()) return new EnoisSecondFactorInput(false, "", "");
+        try {
+            var body = REQUEST_JSON.fromJson(request.getBody().toStringUtf8(), JsonObject.class);
+            if (body == null) return new EnoisSecondFactorInput(false, "", "");
+            return new EnoisSecondFactorInput(true, optionalText(body, "challengeId"), optionalText(body, "code"));
+        } catch (JsonSyntaxException | IllegalArgumentException error) {
+            return new EnoisSecondFactorInput(false, "", "");
+        }
+    }
+
+    private static String optionalText(JsonObject body, String name) {
+        var field = body.get(name);
+        if (field == null || field.isJsonNull()) return "";
+        if (!field.isJsonPrimitive()) throw new IllegalArgumentException();
+        String text = field.getAsString();
+        return text.isBlank() ? "" : text.trim();
+    }
+
+    public static String ingressAddress(HttpRequest request) {
+        String address = DataCodec.header(request, "X-Enois-Client-IP");
+        if (address.length() > 45) return "";
+        try {
+            if (address.contains(":") && address.matches("[0-9a-fA-F:.]+")) {
+                return InetAddress.getByName(address).getHostAddress();
+            }
+            if (!address.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return "";
+            String[] octets = address.split("\\.");
+            byte[] bytes = new byte[4];
+            for (int index = 0; index < bytes.length; index++) {
+                int value = Integer.parseInt(octets[index]);
+                if (value > 255) return "";
+                bytes[index] = (byte) value;
+            }
+            return InetAddress.getByAddress(bytes).getHostAddress();
+        } catch (UnknownHostException failure) {
+            return "";
+        }
+    }
+
+    public static String recoveryHash(String code) {
+        return DataCodec.hash(code.toUpperCase(Locale.ROOT));
+    }
+
+    public static String deviceFingerprint(HttpRequest request) {
+        String device = DataCodec.header(request, "X-Device-Fingerprint");
+        return device.length() > 128 || device.isBlank() ? "" : device;
+    }
+
+    public static byte[] sessionResponse(EnoisSessionRow row, boolean twoFactor, String access, String refresh,
                                          long now, long expiresAt, long refreshExpiresAt) {
-        var response = new RefreshView(Instant.ofEpochMilli(expiresAt).toString(),
-                Instant.ofEpochMilli(refreshExpiresAt).toString(), userView(row, twoFactor, true), "FULL");
+        boolean restricted = refresh.isEmpty();
+        var response = new SessionView(Instant.ofEpochMilli(expiresAt).toString(),
+                restricted ? null : Instant.ofEpochMilli(refreshExpiresAt).toString(),
+                userView(row, twoFactor, true), restricted ? "SANCTIONS_ONLY" : "FULL");
         return json(200, JSON.toJson(response))
                 .addHeaders(header("Set-Cookie", issueCookie("enois_session", access, "Lax", now, expiresAt)))
-                .addHeaders(header("Set-Cookie", issueCookie("enois_refresh", refresh, "Strict", now, refreshExpiresAt)))
+                .addHeaders(header("Set-Cookie", restricted ? clearCookie("enois_refresh", "Strict")
+                        : issueCookie("enois_refresh", refresh, "Strict", now, refreshExpiresAt)))
                 .addHeaders(header("Set-Cookie", clearCookie("enois_2fa_challenge", "Lax")))
                 .build().toByteArray();
     }
 
-    public static byte[] refreshRateLimited() {
+    public static byte[] rateLimited() {
         return json(429, JSON.toJson(new ErrorView("RATE_LIMITED", "Limite de requisicoes excedido.", Instant.now().toString())))
                 .addHeaders(header("Retry-After", "60")).build().toByteArray();
     }
@@ -130,7 +185,7 @@ public final class EnoisSessionCodec {
                             boolean emailVerified, boolean twoFactorEnabled, boolean identityVerified,
                             boolean hasPassword, boolean onboardingCompleted) {}
 
-    private record RefreshView(String expiresAt, String refreshExpiresAt, UserView user, String accessScope) {}
+    private record SessionView(String expiresAt, String refreshExpiresAt, UserView user, String accessScope) {}
 
     private record ErrorView(String code, String message, String timestamp) {}
 }

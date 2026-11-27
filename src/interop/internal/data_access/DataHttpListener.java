@@ -97,6 +97,7 @@ public final class DataHttpListener implements AutoCloseable {
             String path = exchange.getRequestURI().getRawPath();
             boolean logout = path.equals("/internal/data/v1/browser/logout");
             boolean refresh = path.equals("/internal/data/v1/browser/refresh");
+            boolean secondFactor = path.equals("/internal/data/v1/browser/verify");
             boolean accountSession = logout || refresh || path.equals("/internal/data/v1/session");
             if (exchange.getRequestURI().getRawQuery() != null) path += "?" + exchange.getRequestURI().getRawQuery();
             HttpResponse response;
@@ -114,6 +115,10 @@ public final class DataHttpListener implements AutoCloseable {
                         copySingleHeader(exchange, request, "Idempotency-Key");
                     }
                 }
+                if (secondFactor) {
+                    copySingleHeader(exchange, request, "X-Enois-Client-IP");
+                    copySingleHeader(exchange, request, "X-Device-Fingerprint");
+                }
                 response = HttpResponse.parseFrom(handler.handle(request.build().toByteArray()));
             } catch (IllegalArgumentException error) {
                 response = HttpFrames.response(413, "invalid or oversized data request\n");
@@ -122,9 +127,9 @@ public final class DataHttpListener implements AutoCloseable {
             }
             for (var header : response.getHeadersList()) {
                 var name = header.getName().toLowerCase(Locale.ROOT);
-                if (DATA_RESPONSE_HEADERS.contains(name) || (refresh && name.equals("retry-after"))) {
+                if (DATA_RESPONSE_HEADERS.contains(name) || ((refresh || secondFactor) && name.equals("retry-after"))) {
                     exchange.getResponseHeaders().set(header.getName(), header.getValue());
-                } else if ((logout || refresh) && name.equals("set-cookie")) {
+                } else if ((logout || refresh || secondFactor) && name.equals("set-cookie")) {
                     exchange.getResponseHeaders().add(header.getName(), header.getValue());
                 }
             }

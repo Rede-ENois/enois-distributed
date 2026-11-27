@@ -1,0 +1,135 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import internal.data_access.DataCodec
+import internal.data_access.EnoisSessionCodec
+import internal.security.EnoisTotp
+import internal.security.Tokens
+import internal.state.EnoisChallengeRow
+import internal.state.EnoisSecondFactorStore
+import internal.state.EnoisSessionIssue
+import java.lang.System
+
+class EnoisSecondFactor {
+    private EnoisTotp totp
+    private Long accessTtlMillis
+    private Long refreshTtlMillis
+    private Long windowStart
+    private Int requests
+
+    public constructor(String keyFile, Long accessTtlMillis, Long refreshTtlMillis) {
+        this.totp = new EnoisTotp(keyFile)
+        this.accessTtlMillis = accessTtlMillis
+        this.refreshTtlMillis = refreshTtlMillis
+        this.windowStart = System.nanoTime()
+        this.requests = 0
+    }
+
+    public Byte[] verify(EnoisSecondFactorStore storage, HttpRequest request) {
+        if (request.getMethod() != "POST") {
+            return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.")
+        }
+        if (request.getBody().size() > 16384) {
+            return EnoisSessionCodec.error(413, "PAYLOAD_TOO_LARGE", "Requisicao de sessao excede o limite.")
+        }
+        var input = EnoisSessionCodec.secondFactorInput(request)
+        if (!input.valid()) { return EnoisSessionCodec.error(400, "BAD_REQUEST", "Corpo de sessao invalido.") }
+        if (System.nanoTime() - this.windowStart >= 60000000000L) {
+            this.windowStart = System.nanoTime()
+            this.requests = 0
+        }
+        if (this.requests >= 60) { return EnoisSessionCodec.rateLimited() }
+        this.requests = this.requests + 1
+
+        var ip = EnoisSessionCodec.ingressAddress(request)
+        if (ip == "") { return EnoisSessionCodec.error(503, "INGRESS_CONTEXT_REQUIRED", "Origem de rede indisponivel.") }
+        if (storage.blockedIp(ip)) {
+            return EnoisSessionCodec.error(403, "IP_BLOCKED", "Este endereco de rede esta bloqueado pela moderacao. Fale com o suporte se for um erro.")
+        }
+        var id = input.challengeId()
+        if (id == "") { return EnoisSessionCodec.error(400, "TWO_FACTOR_CHALLENGE_NOT_FOUND", "Informe o desafio do login.") }
+        if (id.length > 255) { return this.challengeError("MISSING") }
+        var now = System.currentTimeMillis()
+        var challenge = storage.challenge(id)
+        var state = this.challengeState(challenge, now)
+        if (state != "READY") { return this.challengeError(state) }
+        var code = input.code()
+        if (code.isEmpty()) {
+            return EnoisSessionCodec.error(400, "INVALID_TWO_FACTOR_CODE", "Informe o codigo do segundo fator.")
+        }
+        if (!storage.claimAttempt(id, now, 5)) {
+            state = this.challengeState(storage.challenge(id), System.currentTimeMillis())
+            if (state != "READY") { return this.challengeError(state) }
+            return EnoisSessionCodec.error(429, "TOO_MANY_ATTEMPTS", "Tentativas demais. Entre com sua senha novamente.")
+        }
+
+        challenge = storage.challenge(id)
+        state = this.challengeState(challenge, now)
+        if (state != "READY") { return this.challengeError(state) }
+        var method = challenge.method()
+        if (method != "EMAIL" && method != "TOTP") {
+            return EnoisSessionCodec.error(409, "TWO_FACTOR_CHALLENGE_INVALID", "Este login nao pode ser concluido. Entre com sua senha novamente.")
+        }
+        var emailMatch = method == "EMAIL" && Tokens.matchesHash(challenge.codeHash(), code)
+        var encrypted = ""
+        var step = -1L
+        if (method == "TOTP") {
+            encrypted = storage.totpSecret(challenge.userId())
+            step = this.totp.matchingStep(encrypted, code, now)
+        }
+        var profile = storage.profile(challenge.userId())
+        var twoFactor = profile.totp() || profile.emailOtp() || profile.federatedSecondFactor()
+        var verified = profile.emailVerified() || twoFactor
+        var restricted = profile.sanction() == "SUSPENDED"
+        var banned = profile.sanction() == "BAN" || profile.sanction() == "PERMABAN"
+        var canIssue = profile.found() && verified && !banned
+        var access = ""
+        var refresh = ""
+        var accessHash = ""
+        var refreshHash = ""
+        if (canIssue) {
+            access = Tokens.generate()
+            accessHash = DataCodec.hash(access)
+            if (!restricted) {
+                refresh = Tokens.generate()
+                refreshHash = DataCodec.hash(refresh)
+            }
+        }
+        var device = EnoisSessionCodec.deviceFingerprint(request)
+        var expiry = now + this.accessTtlMillis
+        var refreshExpiry = now + this.refreshTtlMillis
+        var issue = new EnoisSessionIssue(accessHash, refreshHash, now, expiry, refreshExpiry, ip, device, restricted)
+        var outcome = storage.finish(challenge, profile, issue, emailMatch, step, encrypted, EnoisSessionCodec.recoveryHash(code))
+        if (outcome == "EXPIRED") { return this.challengeError("EXPIRED") }
+        if (outcome == "STALE") { return this.challengeError("USED") }
+        if (outcome == "INVALID") {
+            if (step == -2L) {
+                return EnoisSessionCodec.error(409, "TWO_FACTOR_SECRET_UNREADABLE", "O segundo fator desta conta precisa ser reconfigurado. Entre com um código de recuperação ou fale com o suporte.")
+            }
+            return EnoisSessionCodec.error(400, "INVALID_TWO_FACTOR_CODE", "Codigo incorreto.")
+        }
+        if (outcome == "ISSUED") {
+            return EnoisSessionCodec.sessionResponse(profile, twoFactor, access, refresh, now, expiry, refreshExpiry)
+        }
+        if (!profile.found()) { return EnoisSessionCodec.error(404, "USER_NOT_FOUND", "Usuario nao encontrado.") }
+        if (!verified) { return EnoisSessionCodec.error(403, "EMAIL_NOT_VERIFIED", "Confirme sua identidade para entrar.") }
+        return EnoisSessionCodec.error(403, "ACCOUNT_BANNED", "Esta conta foi banida. Fale com o suporte se precisar.")
+    }
+
+    private String challengeState(EnoisChallengeRow challenge, Long now) {
+        if (challenge.id() == "") { return "MISSING" }
+        if (challenge.consumed()) { return "USED" }
+        if (challenge.expiresAtMillis() <= now) { return "EXPIRED" }
+        return "READY"
+    }
+
+    private Byte[] challengeError(String state) {
+        if (state == "EXPIRED") {
+            return EnoisSessionCodec.error(410, "TWO_FACTOR_CHALLENGE_EXPIRED", "Este login expirou. Entre com sua senha novamente.")
+        }
+        if (state == "USED") {
+            return EnoisSessionCodec.error(409, "TWO_FACTOR_CHALLENGE_ALREADY_USED", "Este login ja foi concluido. Entre novamente.")
+        }
+        return EnoisSessionCodec.error(404, "TWO_FACTOR_CHALLENGE_NOT_FOUND", "Este login expirou. Entre com sua senha novamente.")
+    }
+}
