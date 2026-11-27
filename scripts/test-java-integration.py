@@ -4,20 +4,26 @@ import argparse
 import base64
 from contextlib import ExitStack, closing
 import hashlib
+import hmac
+from email import message_from_bytes, policy
 from http.client import HTTPConnection
 from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import os
+from queue import Queue
+import re
 import secrets
 import socket
 import ssl
+from socketserver import BaseRequestHandler, ThreadingTCPServer
 import subprocess
 import tempfile
 import threading
 import time
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, HTTPCookieProcessor, Request, build_opener
 
 
@@ -81,6 +87,65 @@ class GatewayProxy(BaseHTTPRequestHandler):
         pass
 
 
+class SignupMailRelay(BaseRequestHandler):
+    def handle(self):
+        connection = self.request
+        connection.settimeout(5)
+        stream = connection.makefile("rb")
+        secure = authenticated = False
+        try:
+            connection.sendall(b"220 fixture ESMTP\r\n")
+            while line := stream.readline(65536):
+                command, _, arguments = line.strip().partition(b" ")
+                verb = command.upper()
+                if verb == b"EHLO":
+                    capability = b"AUTH PLAIN" if secure else b"STARTTLS"
+                    connection.sendall(b"250-fixture\r\n250 " + capability + b"\r\n")
+                elif verb == b"STARTTLS" and not secure:
+                    connection.sendall(b"220 Ready\r\n")
+                    stream.close()
+                    connection = self.server.tls.wrap_socket(connection, server_side=True)
+                    stream = connection.makefile("rb")
+                    secure = True
+                elif verb == b"AUTH" and secure:
+                    mechanism, _, value = arguments.partition(b" ")
+                    if mechanism.upper() == b"PLAIN" and not value:
+                        connection.sendall(b"334 \r\n")
+                        value = stream.readline(65536).strip()
+                    authenticated = mechanism.upper() == b"PLAIN" and any(
+                        hmac.compare_digest(value, credential) for credential in self.server.auth)
+                    connection.sendall(b"235 Authenticated\r\n" if authenticated else b"535 Invalid credentials\r\n")
+                elif verb == b"QUIT":
+                    connection.sendall(b"221 Goodbye\r\n")
+                    return
+                elif not authenticated:
+                    connection.sendall(b"530 Authentication required\r\n")
+                elif verb == b"DATA":
+                    connection.sendall(b"354 End with dot\r\n")
+                    lines = []
+                    while chunk := stream.readline(65536):
+                        if chunk == b".\r\n":
+                            self.server.messages.put(b"".join(lines))
+                            connection.sendall(b"250 Accepted\r\n")
+                            break
+                        lines.append(chunk[1:] if chunk.startswith(b"..") else chunk)
+                else:
+                    connection.sendall(b"250 OK\r\n")
+        finally:
+            stream.close()
+            connection.close()
+
+
+def signup_mail_token(relay, expected_origin):
+    message = message_from_bytes(relay.messages.get(timeout=5), policy=policy.default)
+    html = message.get_body(preferencelist=("html",)).get_content()
+    link = re.search(r'href="([^"]+/auth/verify\?token=[^"]+)"', html)
+    assert link, "the signup email did not contain a confirmation link"
+    url = urlsplit(link.group(1))
+    assert url.scheme + "://" + url.netloc == expected_origin
+    return parse_qs(url.query)["token"][0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("runtime", "replica-jar", "data-jar", "h2-jar", "java", "etcd"):
@@ -126,11 +191,24 @@ def main():
                                   "CP_ADMIN_TOKEN": admin, "CP_TIMEOUT_MS": "8000"}).stdout
 
     db_url = f"jdbc:h2:file:{root / 'j6'};MODE=MySQL;DB_CLOSE_DELAY=-1"
-    data_command = [args.java, f"-Dloader.path={args.h2_jar}", "-cp", args.data_jar,
+    mail = ThreadingTCPServer(("127.0.0.1", 0), SignupMailRelay)
+    mail.daemon_threads = True
+    mail.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    mail.tls.load_cert_chain(cert, tls_key)
+    mail.messages = Queue()
+    mail_user, mail_password = "fixture-sender@example.invalid", secrets.token_urlsafe(24)
+    mail.auth = tuple(base64.b64encode(f"{identity}\0{mail_user}\0{mail_password}".encode())
+                      for identity in ("", mail_user))
+    threading.Thread(target=mail.serve_forever, daemon=True).start()
+    data_command = [args.java, *java_trust, f"-Dloader.path={args.h2_jar}", "-cp", args.data_jar,
                     "org.springframework.boot.loader.launch.PropertiesLauncher", "--spring.profiles.active=dev",
                     "--server.address=127.0.0.1", f"--server.port={data}", f"--spring.datasource.url={db_url}",
-                    "--rede.auth.cookie-secure=true",
+                    "--rede.auth.cookie-secure=true", "--rede.auth.signup-enabled=true", f"--rede.frontend.url={origin}",
+                    "--spring.mail.host=127.0.0.1", f"--spring.mail.port={mail.server_address[1]}",
+                    f"--spring.mail.username={mail_user}", "--spring.mail.properties.mail.smtp.ssl.checkserveridentity=true",
                     f"--rede.dados.chave-arquivo={root / 'data.key'}", *java_tls]
+    data_env = {"MAIL_PASSWORD": mail_password,
+                "REDE_SECURITY_ENCRYPTION_KEY": base64.b64encode(secrets.token_bytes(32)).decode()}
 
     def data_ready():
         process = processes["data"]
@@ -140,7 +218,7 @@ def main():
     proxy = None
     print(f"J6 logs: {root}", flush=True)
     try:
-        start("data", data_command)
+        start("data", data_command, data_env)
         wait_until(data_ready, "data schema initialized")
         stop("data")
         (root / "data.log").unlink()
@@ -158,7 +236,7 @@ def main():
         execute([args.java, "-cp", args.h2_jar, "org.h2.tools.RunScript", "-url", db_url,
                  "-user", "sa", "-script", seed])
         seed.unlink()
-        start("data", data_command)
+        start("data", data_command, data_env)
         wait_until(data_ready, "data restarted with fixture")
 
         start("etcd", [args.etcd, "--name", "j6", "--data-dir", str(root / "etcd"),
@@ -245,6 +323,43 @@ def main():
         assert preflight["Access-Control-Allow-Origin"] == origin
         assert preflight["Access-Control-Allow-Credentials"] == "true"
         auth_headers = {"Content-Type": "application/json", "X-CSRF-Protection": "1"}
+
+        registration_jar = CookieJar()
+        registration = build_opener(HTTPSHandler(context=public), HTTPCookieProcessor(registration_jar))
+        _, config = request("/auth/config", 200, client=registration)
+        assert json.loads(config)["captchaMode"] == "CHALLENGE"
+        device = {"X-Device-Fingerprint": secrets.token_hex(32)}
+        _, challenge_body = request("/v1/auth/signup-challenge?source=fixture", 200, headers=device, client=registration)
+        challenge = json.loads(challenge_body)
+        question = re.search(r"(\d+)\s*\+\s*(\d+)", challenge["question"])
+        assert question, "unexpected fixture challenge"
+        time.sleep(3.1)
+        new_account = f"signup-{secrets.token_hex(8)}@example.invalid"
+        signup = {"name": "Signup Fixture", "email": new_account, "password": secrets.token_urlsafe(24),
+                  "acceptedTerms": True, "birthDate": "1990-01-01",
+                  "challengeId": challenge["challengeId"], "challengeAnswer": sum(map(int, question.groups()))}
+        signup_headers = auth_headers | device | {"Idempotency-Key": secrets.token_hex(16)}
+        _, rejected = request("/auth/signup", 400, "POST", json.dumps(signup).encode(),
+                              signup_headers | {"X-Device-Fingerprint": secrets.token_hex(32)}, registration)
+        assert json.loads(rejected)["code"] == "SIGNUP_CAPTCHA_INVALID"
+        headers_a, registered = request("/auth/signup", 201, "POST",
+                                        json.dumps(signup).encode(), signup_headers, registration)
+        headers_b, replay = request("/auth/signup", 201, "POST",
+                                    json.dumps(signup).encode(), signup_headers, registration)
+        assert headers_a["X-Enois-Worker"] != headers_b["X-Enois-Worker"]
+        assert json.loads(registered) == json.loads(replay)
+        assert json.loads(registered)["emailSent"] is True
+        request("/auth/me", 401, client=registration)
+        token = signup_mail_token(mail, origin)
+        assert mail.messages.empty(), "signup replay sent a second email"
+        verification = json.dumps({"token": token}).encode()
+        issued, _ = request("/auth/email/verify", 200, "POST", verification, auth_headers, registration)
+        assert len(issued.get_all("Set-Cookie")) == 3
+        _, registered_session = request("/auth/me", 200, client=registration)
+        assert json.loads(registered_session)["emailVerified"] is True
+        request("/auth/email/resend", 202, "POST", json.dumps({"email": "missing@example.invalid"}).encode(),
+                auth_headers, registration)
+
         headers, login = request("/auth/login", 200, "POST",
                                  json.dumps({"email": account, "password": password}).encode(), auth_headers)
         cookies = headers.get_all("Set-Cookie")
@@ -302,13 +417,15 @@ def main():
                           "select count(*) as POST_EVENTS from outbox_events e join posts p on e.aggregate_id=p.id "
                           "where p.author_id='j6-user' and e.event_type='PostPublished'"], text=True).stdout
         assert counts.splitlines()[1].strip() == "1", "publication produced more than one outbox event"
-        print("J6 H2 passed: HTTPS session lifecycle, cross-replica publication, spare takeover and durable replay")
+        print("J6 H2 passed: verified signup, session lifecycle, publication, spare takeover and durable replay")
     finally:
         if proxy is not None:
             proxy.shutdown()
             proxy.server_close()
         for name in reversed(tuple(processes)):
             stop(name)
+        mail.shutdown()
+        mail.server_close()
 
 
 if __name__ == "__main__":
