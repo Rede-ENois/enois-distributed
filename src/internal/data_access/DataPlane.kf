@@ -7,12 +7,15 @@ import internal.data_access.EnoisSessionCodec
 import internal.data_access.EnoisSecondFactor
 import internal.data_access.EnoisLogin
 import internal.data_access.EnoisEmailVerification
+import internal.data_access.EnoisSignup
+import internal.data_access.EnoisPosts
 import internal.data_access.JobEngine
 import internal.application.LeaseSigner
 import internal.security.Tokens
 import box.Environment
 import internal.state.StateStore
 import internal.state.EnoisSessionStore
+import internal.state.EnoisPostStore
 import runtime.protocol.AccessLease
 import runtime.protocol.DataState
 import application.protocol.HttpRequest
@@ -34,6 +37,9 @@ class DataPlane implements DataHttpHandler {
     private EnoisSecondFactor secondFactor
     private EnoisLogin login
     private EnoisEmailVerification emailVerification
+    private EnoisSignup signup
+    private EnoisPosts posts
+    private Bool browserPreview
     public constructor(StateStore store, String keyFile, String operator, String app, Long leaseMs, Int maxJobs) {
         if (!DataCodec.key(app) || operator.length < 32 || operator.length > 1024 || leaseMs < 500L || leaseMs > 30000L || maxJobs < 1 || maxJobs > 128) { throw "DATA_INPUT: invalid data service settings" }
         this.store = store
@@ -54,6 +60,12 @@ class DataPlane implements DataHttpHandler {
         var enoisAccount = app == "enois-backend" && EnoisSessionStore.supports(store)
         this.login = EnoisLogin(enoisAccount, this.accessTtlMillis, this.refreshTtlMillis)
         this.emailVerification = EnoisEmailVerification(enoisAccount, this.login, this.accessTtlMillis, this.refreshTtlMillis)
+        this.signup = EnoisSignup(enoisAccount, factorKey, this.login.smtp())
+        this.posts = EnoisPosts(enoisAccount)
+        this.browserPreview = enoisAccount && Environment.text("DATA_ENOIS_J6_PREVIEW_ENABLED", "false") == "true"
+        if (this.browserPreview && !EnoisPostStore.from(this.store).browserTablesPresent()) {
+            throw "DATA_STATE: browser preview requires the migrated application tables"
+        }
         DataCodec.state(this.store.read().value())
     }
     public Byte[] handle(Byte[] bytes) {
@@ -69,7 +81,10 @@ class DataPlane implements DataHttpHandler {
                 && (path == "/internal/data/v1/session" || path == "/internal/data/v1/browser/logout"
                     || path == "/internal/data/v1/browser/refresh" || path == "/internal/data/v1/browser/verify"
                     || path == "/internal/data/v1/browser/login" || path == "/internal/data/v1/browser/email/verify"
-                    || path == "/internal/data/v1/browser/email/resend")
+                    || path == "/internal/data/v1/browser/email/resend" || path == "/internal/data/v1/browser/config"
+                    || path == "/internal/data/v1/browser/signup-challenge" || path == "/internal/data/v1/browser/signup"
+                    || path == "/internal/data/v1/posts" || path.startsWith("/internal/data/v1/posts/")
+                    || (this.browserPreview && path == "/internal/data/v1/ready"))
             if (!accountRequest && !path.startsWith(prefix + "/")) { return DataCodec.text(404, "unknown application") }
             var authorization = DataCodec.header(request, "Authorization")
             if (!authorization.startsWith("Bearer ")) { throw "DATA_AUTH: workload or operator credential required" }
@@ -106,6 +121,12 @@ class DataPlane implements DataHttpHandler {
                 if (accountRequest) {
                     if (fenced && !this.store.comparePut(read.revision(), edit.bytes())) { continue }
                     var sessions = EnoisSessionStore.from(this.store)
+                    if (path == "/internal/data/v1/ready") {
+                        if (request.getMethod() != "GET") {
+                            return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.")
+                        }
+                        return EnoisSessionCodec.commandResponse(204, "")
+                    }
                     if (path == "/internal/data/v1/session") { return this.enoisSessionLookup(sessions, request) }
                     if (path == "/internal/data/v1/browser/refresh") { return this.enoisRefresh(sessions, request) }
                     if (path == "/internal/data/v1/browser/verify") { return this.secondFactor.verify(sessions.secondFactor(), request) }
@@ -115,6 +136,15 @@ class DataPlane implements DataHttpHandler {
                     }
                     if (path == "/internal/data/v1/browser/email/resend") {
                         return this.emailVerification.resend(sessions, request, this.lock)
+                    }
+                    if (path == "/internal/data/v1/browser/config") { return this.signup.config(request) }
+                    if (path == "/internal/data/v1/browser/signup-challenge") { return this.signup.issue(request) }
+                    if (path == "/internal/data/v1/browser/signup") {
+                        return this.signup.register(this.store, sessions, request, actor, this.lock)
+                    }
+                    if (path == "/internal/data/v1/posts") { return this.posts.publish(EnoisPostStore.from(this.store), sessions, request) }
+                    if (path.startsWith("/internal/data/v1/posts/")) {
+                        return this.posts.read(EnoisPostStore.from(this.store), sessions, request, path.substring("/internal/data/v1/posts/".length))
                     }
                     return this.enoisLogout(sessions, request)
                 }

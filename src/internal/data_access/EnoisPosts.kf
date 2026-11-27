@@ -1,0 +1,139 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import box.Environment
+import internal.data_access.DataCodec
+import internal.data_access.EnoisPostCodec
+import internal.data_access.EnoisSessionCodec
+import internal.state.EnoisPostStore
+import internal.state.EnoisSessionRow
+import internal.state.EnoisSessionStore
+import java.lang.System
+import java.util.UUID
+
+class EnoisPosts {
+    private Bool forcedPanic
+    private Long cooldown
+
+    public constructor(Bool configured) {
+        var panic = ""
+        var seconds = 30
+        if (configured) {
+            panic = Environment.text("PANIC_MODE", "").trim().toLowerCase()
+            seconds = Environment.number("DATA_ENOIS_NEW_ACCOUNT_COOLDOWN_SECONDS", 30, 0, 86400)
+        }
+        this.forcedPanic = panic == "yes" || panic == "true" || panic == "on" || panic == "1"
+        this.cooldown = (seconds as Long) * 1000L
+    }
+
+    public Byte[] read(EnoisPostStore posts, EnoisSessionStore sessions, HttpRequest request, String id) {
+        if (request.getMethod() != "GET") { return this.method() }
+        if (!id.matches("[A-Za-z0-9_.-]{1,255}")) { return this.notFound() }
+        var now = System.currentTimeMillis()
+        var user = this.viewer(sessions, request, now)
+        var viewerId = ""
+        if (user.found() && this.verified(user)) { viewerId = user.id() }
+        var body = posts.read(id, viewerId, now)
+        if (body.isEmpty()) { return this.notFound() }
+        return EnoisSessionCodec.commandResponse(200, body)
+    }
+
+    public Byte[] publish(EnoisPostStore posts, EnoisSessionStore sessions, HttpRequest request) {
+        if (request.getMethod() != "POST") { return this.method() }
+        if (this.forcedPanic || posts.panic()) {
+            return EnoisSessionCodec.error(429, "PANIC_MODE", "Escritas temporariamente bloqueadas pelo modo panico.")
+        }
+        var now = System.currentTimeMillis()
+        var session = this.viewer(sessions, request, now)
+        if (!session.found() || session.id().isEmpty()) {
+            return EnoisSessionCodec.error(401, "UNAUTHENTICATED", "Sessao invalida ou expirada.")
+        }
+        if (!this.verified(session)) {
+            return EnoisSessionCodec.error(403, "EMAIL_NOT_VERIFIED", "Confirme sua identidade para publicar.")
+        }
+        var input = EnoisPostCodec.input(request)
+        if (input == null) { return EnoisSessionCodec.error(400, "BAD_REQUEST", "Corpo de publicacao invalido.") }
+        var id = "post_" + UUID.randomUUID().toString().replace("-", "")
+        if (input.trapped()) { return EnoisSessionCodec.commandResponse(201, "{\"id\":\"" + id + "\"}") }
+        var key = DataCodec.header(request, "Idempotency-Key").trim()
+        if (key.isEmpty() || key.length > 255) {
+            return EnoisSessionCodec.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key obrigatoria.")
+        }
+        var user = session.id()
+        var hash = input.hash()
+        var prior = posts.prior(user, key)
+        if (prior != null) {
+            if (prior.hash() != hash) {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_PAYLOAD_CONFLICT", "Idempotency-Key reutilizada com payload diferente.")
+            }
+            if (prior.status() == "PROCESSING") {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_IN_PROGRESS", "Comando ainda em processamento.")
+            }
+            if (prior.status() == "FAILED") {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_FAILED", "Comando anterior falhou.")
+            }
+            return EnoisSessionCodec.commandResponse(prior.code(), prior.body())
+        }
+        var author = posts.author(user)
+        if (author == null) { return EnoisSessionCodec.error(404, "USER_NOT_FOUND", "Usuario nao encontrado.") }
+        var birth = author.birthDate()
+        if (birth == null) {
+            return EnoisSessionCodec.error(403, "BIRTH_DATE_REQUIRED", "Confirme sua data de nascimento para continuar.")
+        }
+        if (EnoisPostCodec.minor(birth) && !author.consent()) {
+            return EnoisSessionCodec.error(403, "PARENTAL_CONSENT_REQUIRED", "Sua conta precisa da autorizacao de um responsavel para publicar.")
+        }
+        if (author.restricted()) {
+            return EnoisSessionCodec.error(403, "ACCOUNT_RESTRICTED", "Sua conta esta restrita. Consulte a pagina Penalidades.")
+        }
+        if (now - author.createdAt() < this.cooldown) {
+            return EnoisSessionCodec.error(429, "ACCOUNT_TOO_NEW", "Aguarde um momento antes de publicar.")
+        }
+        if (input.postType().isEmpty()) {
+            return EnoisSessionCodec.error(400, "INVALID_POST_TYPE", "Tipo de post obrigatorio.")
+        }
+        if (!input.publicText()) {
+            return EnoisSessionCodec.error(400, "POST_FORMAT_UNSUPPORTED", "Este formato de publicacao ainda esta indisponivel.")
+        }
+        var topic = input.category()
+        if (topic.isEmpty()) { return EnoisSessionCodec.error(400, "TOPIC_REQUIRED", "Escolha o assunto da publicacao.") }
+        if (!EnoisPostCodec.validTopic(topic)) { return EnoisSessionCodec.error(400, "INVALID_TOPIC", "Assunto invalido.") }
+        var text = input.text()
+        if (text.length > 1200) { return EnoisSessionCodec.error(400, "CONTENT_TOO_LONG", "Este tipo de post aceita no maximo 1200 caracteres.") }
+        text = EnoisPostCodec.clean(text)
+        if (text.trim().isEmpty()) { return EnoisSessionCodec.error(400, "INVALID_CONTENT", "Conteudo obrigatorio.") }
+        if (text.contains("{{media:")) { return EnoisSessionCodec.error(400, "POST_FORMAT_UNSUPPORTED", "Midia indisponivel para este post.") }
+        if (input.tagCount() > 5) {
+            return EnoisSessionCodec.error(400, "TOO_MANY_TAGS", "Post deve ter no maximo 5 tags.")
+        }
+        if (input.tagTooLong()) {
+            return EnoisSessionCodec.error(400, "BAD_REQUEST", "Cada tag deve ter ate 255 caracteres.")
+        }
+        var recent = posts.recent(user, now - 3600000L, text)
+        if (recent.count() >= 10) { return EnoisSessionCodec.verificationRateLimited() }
+        if (recent.duplicate()) {
+            return EnoisSessionCodec.error(409, "DUPLICATE_CONTENT", "Voce ja publicou este conteudo recentemente.")
+        }
+        return EnoisSessionCodec.commandResponse(201, posts.publish(id, user, topic, text, input, now, key, hash))
+    }
+
+    private EnoisSessionRow viewer(EnoisSessionStore sessions, HttpRequest request, Long now) {
+        var token = DataCodec.header(request, "X-Session-Token").trim()
+        if (token.isEmpty() || token.length > 255) { return EnoisSessionRow.missing() }
+        var row = sessions.readEnoisSession(DataCodec.hash(token))
+        if (!row.found() && !EnoisSessionCodec.storedHash(token)) { row = sessions.readEnoisSession(token) }
+        var sanction = row.sanction()
+        if (!row.found() || row.revoked() || row.sanctionsOnly() || row.expiresAtMillis() <= now
+                || sanction == "SUSPENDED" || sanction == "BAN" || sanction == "PERMABAN") {
+            return EnoisSessionRow.missing()
+        }
+        return row
+    }
+
+    private Bool verified(EnoisSessionRow user) {
+        return user.emailVerified() || user.totp() || user.emailOtp() || user.federatedSecondFactor()
+    }
+
+    private Byte[] notFound() { return EnoisSessionCodec.error(404, "POST_NOT_FOUND", "Post nao encontrado.") }
+    private Byte[] method() { return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.") }
+}

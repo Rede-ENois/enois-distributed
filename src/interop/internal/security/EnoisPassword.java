@@ -14,6 +14,17 @@ public final class EnoisPassword {
     private static final SecureRandom RANDOM = new SecureRandom();
     private final byte[] dummySalt = RANDOM.generateSeed(16);
 
+    public String hash(String password) {
+        byte[] salt = RANDOM.generateSeed(16);
+        byte[] derived = derive(password, salt, ITERATIONS);
+        try {
+            var encoder = Base64.getEncoder();
+            return ITERATIONS + ":" + encoder.encodeToString(salt) + ":" + encoder.encodeToString(derived);
+        } finally {
+            Arrays.fill(derived, (byte) 0);
+        }
+    }
+
     public boolean matches(String password, String stored) {
         var parts = stored.split(":", -1);
         if (parts.length == 3) {

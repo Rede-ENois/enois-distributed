@@ -91,11 +91,7 @@ class EnoisEmailVerification {
                 if (!this.sendCode(hash, profile.email(), code, lock)) {
                     return EnoisSessionCodec.error(503, "EMAIL_SEND_FAILED", "Nao foi possivel enviar o codigo por e-mail agora.")
                 }
-                if (actor.getExpiresUnixMs() <= System.currentTimeMillis()) { throw "DATA_AUTH: expired data grant" }
-                var fence = DataCodec.fence(DataCodec.state(state.read().value()), actor.getNodeId())
-                if (DataCodec.compare(actor, fence) != 0 || actor.getSessionId() != fence.getSessionId()) {
-                    throw "DATA_CONFLICT: workload generation replaced"
-                }
+                requireCurrentDataGrant(state, actor)
                 codeHash = DataCodec.hash(code)
             }
         } else if (profile.sanction() == "BAN" || profile.sanction() == "PERMABAN") {

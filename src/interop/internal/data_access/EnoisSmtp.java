@@ -68,6 +68,12 @@ public final class EnoisSmtp {
                 + "Ele é válido por 24 horas. Se você não solicitou o link, ignore esta mensagem.");
     }
 
+    public boolean sendSignupNotice(String recipient, String origin) {
+        return send(recipient, "Tentativa de cadastro no Énóis", "Alguém tentou criar uma conta no Énóis usando "
+                + "seu e-mail. Você já tem uma conta. Se foi você, entre na sua conta em " + origin
+                + ". Se não foi você, ignore esta mensagem.");
+    }
+
     public static String frontendOrigin(String value) {
         if (value.isEmpty()) return "";
         var uri = URI.create(value);

@@ -10,6 +10,7 @@ public interface EnoisSessionStore {
     EnoisSecondFactorStore secondFactor();
     EnoisLoginStore login();
     EnoisEmailVerificationStore emailVerification();
+    EnoisSignupStore signup();
 
     static boolean supports(StateStore store) {
         return store instanceof EnoisSessionStore;

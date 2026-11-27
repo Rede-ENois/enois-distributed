@@ -21,6 +21,8 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     private final EnoisSecondFactorStore factors;
     private final EnoisLoginStore login;
     private final EnoisEmailVerificationStore emailVerification;
+    private final EnoisSignupStore signup;
+    private final EnoisPostStore posts;
     private final String app;
     private boolean closed;
 
@@ -37,6 +39,10 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
         properties.setProperty("password", readPassword(passwordFile));
         properties.setProperty("serverSslCert", Path.of(caFile).toAbsolutePath().toString());
         properties.setProperty("fallbackToSystemTrustStore", "false");
+        // Session expiry and publication instants have to survive the Java owner handoff.
+        properties.setProperty("connectionTimeZone", "UTC");
+        properties.setProperty("forceConnectionTimeZoneToSession", "true");
+        properties.setProperty("preserveInstants", "true");
         try {
             connection = DriverManager.getConnection("jdbc:mariadb://" + host + ":" + port + "/" + database
                     + "?sslMode=verify-full&connectTimeout=3000&socketTimeout=5000", properties);
@@ -46,6 +52,8 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
         this.factors = new EnoisSecondFactorStore(connection);
         this.login = new EnoisLoginStore(connection, factors);
         this.emailVerification = new EnoisEmailVerificationStore(connection, factors, login);
+        this.signup = new EnoisSignupStore(connection);
+        this.posts = new EnoisPostStore(connection);
         boolean ready = false;
         try (var statement = connection.prepareStatement("SELECT GET_LOCK(" + LOCK_NAME + ", 0)")) {
             statement.setString(1, app);
@@ -275,6 +283,17 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     public synchronized EnoisEmailVerificationStore emailVerification() {
         requireOpen();
         return emailVerification;
+    }
+
+    @Override
+    public synchronized EnoisSignupStore signup() {
+        requireOpen();
+        return signup;
+    }
+
+    synchronized EnoisPostStore posts() {
+        requireOpen();
+        return posts;
     }
 
     @Override

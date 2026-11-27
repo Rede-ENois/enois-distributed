@@ -32,6 +32,9 @@ SECOND_FACTOR = "/internal/data/v1/browser/verify"
 LOGIN = "/internal/data/v1/browser/login"
 EMAIL_VERIFY = "/internal/data/v1/browser/email/verify"
 EMAIL_RESEND = "/internal/data/v1/browser/email/resend"
+SIGNUP_CONFIG = "/internal/data/v1/browser/config"
+SIGNUP_CHALLENGE = "/internal/data/v1/browser/signup-challenge"
+SIGNUP = "/internal/data/v1/browser/signup"
 ENCRYPTED_TOTP_FIXTURE = "AAAAAAAAAAAAAAAAieIaeQouKThAF/aH67zXSTUlWY5w6GgilvvG2iRJf9/HSGavOOhqvTsjWJQYuAOC"
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -125,6 +128,9 @@ def fixture_schema(token_hash, legacy_token, password_hash):
     CREATE TABLE email_verification_tokens (
       token VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255) NOT NULL, expires_at TIMESTAMP NOT NULL,
       used_at TIMESTAMP NULL, created_at TIMESTAMP NOT NULL
+    ) ENGINE=InnoDB;
+    CREATE TABLE signup_challenge_nonces (
+      nonce VARCHAR(64) PRIMARY KEY, expires_at TIMESTAMP NOT NULL, KEY (expires_at)
     ) ENGINE=InnoDB;
     CREATE TABLE password_reset_tokens (token VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255),
       created_at TIMESTAMP NOT NULL, expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP NULL) ENGINE=InnoDB;
@@ -235,7 +241,8 @@ def verify(runtime, root):
         with reply:
             acceptable = status if isinstance(status, tuple) else (status,)
             assert reply.code in acceptable, f"{path} returned {reply.code}, expected {status}"
-            if path in (SESSION, LOGOUT, REFRESH, SECOND_FACTOR, LOGIN, EMAIL_VERIFY, EMAIL_RESEND):
+            if path in (SESSION, LOGOUT, REFRESH, SECOND_FACTOR, LOGIN, EMAIL_VERIFY, EMAIL_RESEND,
+                        SIGNUP_CONFIG, SIGNUP_CHALLENGE, SIGNUP):
                 assert reply.headers.get("X-Enois-Data-Protocol") == "1", "missing protocol header"
                 assert reply.headers.get("Cache-Control") == "no-store", "missing no-store"
             if path == LOGOUT and status in (200, 400, 409):
@@ -292,7 +299,8 @@ def verify(runtime, root):
                 f"GRANT INSERT ON {database}.notifications TO 'fixture_native'@'127.0.0.1';"
                 f"GRANT INSERT, UPDATE ON {database}.users TO 'fixture_native'@'127.0.0.1';"
                 f"GRANT INSERT ON {database}.user_credentials TO 'fixture_native'@'127.0.0.1';"
-                f"GRANT UPDATE, DELETE ON {database}.pending_signups TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT, UPDATE, DELETE ON {database}.pending_signups TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT, DELETE ON {database}.signup_challenge_nonces TO 'fixture_native'@'127.0.0.1';"
                 f"GRANT INSERT, UPDATE ON {database}.email_verification_tokens TO 'fixture_native'@'127.0.0.1';")
 
     database = ["mariadbd", "--no-defaults", f"--datadir={root / 'db'}", f"--socket={socket_path}",
@@ -314,14 +322,15 @@ def verify(runtime, root):
         env |= {"DATA_ENOIS_SMTP_HOST": "127.0.0.1", "DATA_ENOIS_SMTP_PORT": str(smtp.server_address[1]),
                 "DATA_ENOIS_SMTP_USERNAME": mail_user,
                 "DATA_ENOIS_SMTP_PASSWORD_FILE": str(private_file(root / "mail-password", mail_password)),
-                "DATA_ENOIS_FRONTEND_ORIGIN": "https://fixture.example.invalid/"}
+                "DATA_ENOIS_FRONTEND_ORIGIN": "https://fixture.example.invalid/",
+                "DATA_ENOIS_SIGNUP_ENABLED": "true"}
         wait(lambda: sql("SELECT 1"), server, "MariaDB", sql_log)
         sql("CREATE DATABASE fixture; CREATE DATABASE restored; USE fixture;" + checkpoint_schema
             + f"INSERT INTO enois_data_state VALUES ('{APP}', 1, 0, '');" + fixture_schema(session_hash, legacy, password_hash)
             + f"CREATE USER 'fixture_native'@'127.0.0.1' IDENTIFIED BY '{sql_password}' REQUIRE SSL;"
             + "GRANT SELECT, UPDATE ON fixture.enois_data_state TO 'fixture_native'@'127.0.0.1';"
             + "GRANT INSERT, UPDATE ON fixture.auth_sessions TO 'fixture_native'@'127.0.0.1';"
-            + "GRANT INSERT ON fixture.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
+            + "GRANT INSERT, UPDATE ON fixture.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
             + "GRANT SELECT ON fixture.* TO 'fixture_native'@'127.0.0.1';" + factor_permissions("fixture"))
         logout_session, logout_refresh, refresh_session, rollback_session = (secrets.token_urlsafe() for _ in range(4))
         add_session(logout_session)
@@ -680,6 +689,58 @@ def verify(runtime, root):
             request(published_thumbnail, 404, credential=operator)
             duplicate = subprocess.run(launch, env={**env, "DATA_PORT": str(second)}, capture_output=True, timeout=12)
             assert duplicate.returncode and b"already has an owner" in duplicate.stderr
+            config = json.loads(request(SIGNUP_CONFIG, 200, credential=newer))
+            assert config == {"captchaMode": "CHALLENGE", "turnstileSiteKey": None, "googleLoginEnabled": False}
+            request(SIGNUP_CONFIG, 401, credential=operator)
+            signup_headers = {"X-Enois-Client-IP": "192.0.2.70", "X-Device-Fingerprint": "signup-device"}
+
+            def signup_challenge(headers=signup_headers):
+                prompt = json.loads(request(SIGNUP_CHALLENGE, 200, credential=newer, extra_headers=headers))
+                left, right = re.findall(r"\d+", prompt["question"])
+                return {"challengeId": prompt["challengeId"], "challengeAnswer": int(left) + int(right)}
+
+            def signup(form, status, key, *, headers=signup_headers, credential=newer):
+                return json.loads(request(SIGNUP, status, credential=credential,
+                                          body=json.dumps(form).encode(), method="POST",
+                                          extra_headers={**headers, "Idempotency-Key": key}))
+
+            new_email = "native-signup@example.invalid"
+            new_form = {"email": new_email, "name": "Native Member", "birthDate": "2000-01-01",
+                        "password": password, "acceptedTerms": True, **signup_challenge()}
+            expected_signup = {"email": new_email, "emailSent": True, "verificationRequired": True}
+            assert signup(new_form, 401, "signup-main", credential=operator)["code"] == "DATA_AUTH"
+            assert signup(new_form, 400, "")["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+            assert signup(new_form, 400, "signup-main")["code"] == "SIGNUP_CAPTCHA_TOO_FAST"
+            wrong_binding = {**signup_headers, "X-Device-Fingerprint": "different-device"}
+            assert signup(new_form, 400, "signup-main", headers=wrong_binding)["code"] == "SIGNUP_CAPTCHA_INVALID"
+            assert signup({**new_form, "birthDate": "2020-01-01"}, 400, "signup-main")["code"] == "INVALID_BIRTH_DATE"
+            assert signup({**new_form, "password": "12345678"}, 400, "signup-main")["code"] == "WEAK_PASSWORD"
+            rejected_headers = {**signup_headers, "X-Enois-Client-IP": "192.0.2.71"}
+            assert signup({**new_form, "name": "probe"}, 403, "signup-main",
+                          headers=rejected_headers)["code"] == "SIGNUP_REFUSED"
+            time.sleep(3.05)
+            smtp.awaiting_ack.clear()
+            smtp.acknowledge.clear()
+            with ThreadPoolExecutor(max_workers=1) as browser:
+                signup_response = browser.submit(signup, new_form, 201, "signup-main")
+                try:
+                    assert smtp.awaiting_ack.wait(3), "SMTP never received the signup link"
+                    assert signup(new_form, 409, "signup-main", credential=second_replica)["code"] == "IDEMPOTENCY_IN_PROGRESS"
+                    request(SESSION, 200, session, second_replica)
+                    assert sql(f"SELECT COUNT(*) FROM fixture.users WHERE email='{new_email}'").strip() == b"0"
+                    assert sql(f"SELECT COUNT(*) FROM fixture.pending_signups WHERE email='{new_email}'").strip() == b"1"
+                finally:
+                    smtp.acknowledge.set()
+                assert signup_response.result() == expected_signup
+            new_link = verification_link()
+            assert signup(new_form, 201, "signup-main", credential=second_replica) == expected_signup
+            assert smtp.messages.empty()
+            reuse_headers = {**signup_headers, "X-Enois-Client-IP": "192.0.2.72"}
+            assert signup(new_form, 400, "reused-nonce", headers=reuse_headers)["code"] == "SIGNUP_CAPTCHA_REUSED"
+            assert login(new_email, password, 403, second_replica)["code"] == "EMAIL_NOT_VERIFIED"
+            assert confirm(new_link, 200, second_replica)["user"]["email"] == new_email
+            assert login(new_email, password, 200, newer)["user"]["username"] == "native-member"
+
             sql("CREATE TRIGGER fixture.failure BEFORE INSERT ON fixture.idempotency_keys FOR EACH ROW "
                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
             request(LOGOUT, 503, rollback_session, newer, method="POST", extra_headers={"Idempotency-Key": "rollback"})
@@ -690,7 +751,7 @@ def verify(runtime, root):
             execute(client + ["restored"], input=dump)
             sql("GRANT SELECT, UPDATE ON restored.enois_data_state TO 'fixture_native'@'127.0.0.1';"
                 "GRANT INSERT, UPDATE ON restored.auth_sessions TO 'fixture_native'@'127.0.0.1';"
-                "GRANT INSERT ON restored.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
+                "GRANT INSERT, UPDATE ON restored.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
                 "GRANT SELECT ON restored.* TO 'fixture_native'@'127.0.0.1';" + factor_permissions("restored"))
         started = time.monotonic()
         with process(launch, restore_log, {**env, "DATA_MARIADB_DATABASE": "restored"}) as restored:
@@ -709,6 +770,8 @@ def verify(runtime, root):
             assert json.loads(request(SESSION, 200, browser_tokens["enois_session"].value, second_replica)) == expected
             assert json.loads(request(SESSION, 200, active_session, second_replica)) == activated_user
             assert confirm(legacy_link, 409)["code"] == "TOKEN_ALREADY_USED"
+            assert signup(new_form, 201, "signup-main", credential=second_replica) == expected_signup
+            assert smtp.messages.empty()
             assert verify_factor(email_challenge, code, 409, newer)["code"] == "TWO_FACTOR_CHALLENGE_ALREADY_USED"
             sql("CREATE TRIGGER restored.refresh_failure BEFORE INSERT ON restored.auth_sessions FOR EACH ROW "
                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
@@ -741,7 +804,7 @@ def verify(runtime, root):
         with process(launch, restore_log, {**env, "DATA_MARIADB_DATABASE": "restored"}) as restored:
             wait(lambda: request("/healthz", 200), restored, "recovered email activation", restore_log)
             assert confirm(retry_token, 200)["user"]["email"] == retry_email
-        print("Native login, second factor, email confirmation and resend, session rotation, logout replay, "
+        print("Native signup, login, second factor, email confirmation and resend, session rotation, logout replay, "
               f"and thumbnail intent verified. Restore and recovery checks took {time.monotonic() - started:.2f}s.")
 
 

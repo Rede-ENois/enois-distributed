@@ -100,6 +100,10 @@ public final class DataHttpListener implements AutoCloseable {
             boolean login = path.equals("/internal/data/v1/browser/login") || path.equals("/internal/data/v1/browser/verify");
             boolean emailVerify = path.equals("/internal/data/v1/browser/email/verify");
             boolean emailResend = path.equals("/internal/data/v1/browser/email/resend");
+            boolean signup = path.equals("/internal/data/v1/browser/signup");
+            boolean signupChallenge = path.equals("/internal/data/v1/browser/signup-challenge");
+            boolean publish = path.equals("/internal/data/v1/posts");
+            boolean post = publish || path.startsWith("/internal/data/v1/posts/");
             boolean accountSession = logout || refresh || path.equals("/internal/data/v1/session");
             if (exchange.getRequestURI().getRawQuery() != null) path += "?" + exchange.getRequestURI().getRawQuery();
             HttpResponse response;
@@ -110,14 +114,14 @@ public final class DataHttpListener implements AutoCloseable {
                         request.addHeaders(Header.newBuilder().setName(name).setValue(value));
                     }
                 }
-                if (accountSession) {
+                if (accountSession || signup || signupChallenge || post) {
                     copySingleHeader(exchange, request, "X-Session-Token");
                     if (logout || refresh) copySingleHeader(exchange, request, "X-Enois-Refresh-Token");
-                    if (logout) {
+                    if (logout || signup || publish) {
                         copySingleHeader(exchange, request, "Idempotency-Key");
                     }
                 }
-                if (login) {
+                if (login || signup || signupChallenge) {
                     copySingleHeader(exchange, request, "X-Enois-Client-IP");
                     copySingleHeader(exchange, request, "X-Device-Fingerprint");
                 }
@@ -131,7 +135,8 @@ public final class DataHttpListener implements AutoCloseable {
             for (var header : response.getHeadersList()) {
                 var name = header.getName().toLowerCase(Locale.ROOT);
                 if (DATA_RESPONSE_HEADERS.contains(name)
-                        || ((refresh || login || emailVerify || emailResend) && name.equals("retry-after"))) {
+                        || ((refresh || login || emailVerify || emailResend || signup || signupChallenge || publish)
+                            && name.equals("retry-after"))) {
                     exchange.getResponseHeaders().set(header.getName(), header.getValue());
                 } else if ((logout || refresh || login || emailVerify) && name.equals("set-cookie")) {
                     exchange.getResponseHeaders().add(header.getName(), header.getValue());
