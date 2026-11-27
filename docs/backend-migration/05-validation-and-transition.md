@@ -39,7 +39,8 @@ The test checks revoked and expired sessions, sanctions, concurrent refreshes
 from two replicas, token hashes at rest, cookie attributes and legacy refresh
 compatibility. It also verifies the Java logout replay row, the rollback of
 revocation when an insert fails and the recovery of rotated sessions, logout
-replay and workload fencing after restore.
+replay and workload fencing after restore. A queued PNG thumbnail intent also
+survives restore with its source still quarantined.
 It requires `mariadb-install-db`, `mariadbd`, `mariadb`, `mariadb-dump` and
 `openssl` on the local test machine.
 

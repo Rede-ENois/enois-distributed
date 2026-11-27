@@ -1,12 +1,14 @@
 package internal.data_access;
 import java.nio.charset.*;
 import java.util.Arrays;
-/** Bounded deterministic fixtures; no arbitrary executable code or URL fetching. */
-public final class FixtureTransforms {
-    private FixtureTransforms(){}
-    public static boolean supported(String kind){return kind.equals("text.uppercase.v1")||kind.equals("media.invert.v1");}
+/** Bounded deterministic transformations over bytes supplied by the data plane. */
+public final class TaskTransforms {
+    private TaskTransforms(){}
+    public static boolean supported(String kind){return kind.equals("text.uppercase.v1")||kind.equals("media.invert.v1")||kind.equals("media.thumbnail.png.v1");}
+    public static void validatePng(byte[] input) { PngThumbnail.validate(input); }
     public static byte[] run(String kind,byte[] input){
         if(input.length>65536)throw new IllegalArgumentException("DATA_INPUT: task input exceeds 64 KiB");
+        if(kind.equals("media.thumbnail.png.v1"))return PngThumbnail.render(input);
         if(kind.equals("text.uppercase.v1")) {
             try {var text=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(input)).toString();
                 byte[] out=text.toUpperCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8);

@@ -13,7 +13,13 @@ public final class DataClient implements AutoCloseable {
     }
     public HttpResponse backend(String endpoint,String app,String token,HttpRequest request){
         var b=request.toBuilder().clearHeaders();
-        for(var h:request.getHeadersList())if(h.getName().equalsIgnoreCase("authorization"))b.addHeaders(Header.newBuilder().setName("X-Enois-User-Authorization").setValue(h.getValue()));
+        for (var header : request.getHeadersList()) {
+            if (header.getName().equalsIgnoreCase("authorization")) {
+                b.addHeaders(Header.newBuilder().setName("X-Enois-User-Authorization").setValue(header.getValue()));
+            } else if (header.getName().equalsIgnoreCase("content-type")) {
+                b.addHeaders(header);
+            }
+        }
         b.addHeaders(Header.newBuilder().setName("authorization").setValue("Bearer "+token));
         b.setPath("/v1/apps/"+app+request.getPath());
         return HttpFrames.dataForward(client,HttpFrames.base(endpoint),b.build(),System.currentTimeMillis()+4000);

@@ -51,7 +51,7 @@ public final class DataCodec {
     public static Job renewed(Job j,long expiry){return j.toBuilder().setLeaseExpiresUnixMs(expiry).build();}
     public static Job status(Job j,int status,String detail){return j.toBuilder().setStatusValue(status).setDetail(detail).setLeaseExpiresUnixMs(0).build();}
     public static Job finished(Job j,byte[] result){return j.toBuilder().setStatus(JobStatus.SUCCEEDED).setResult(ByteString.copyFrom(result)).setResultHash(Artifacts.sha256(result)).setCompletedUnixMs(System.currentTimeMillis()).setDetail("validated").setLeaseExpiresUnixMs(0).build();}
-    public static MediaObject object(String app,String key,byte[] bytes,String job,long revision,boolean published){return MediaObject.newBuilder().setAppId(app).setKey(key).setValue(ByteString.copyFrom(bytes)).setContentType("image/x-portable-graymap")
+    public static MediaObject object(String app,String key,byte[] bytes,String type,String job,long revision,boolean published){return MediaObject.newBuilder().setAppId(app).setKey(key).setValue(ByteString.copyFrom(bytes)).setContentType(type)
         .setJobId(job).setInputVersion(revision).setPublished(published).setSha256(Artifacts.sha256(bytes)).build();}
     public static TaskResult result(byte[] bytes){return parse(TaskResult.parser(),bytes);}
     public static TaskRenew renew(byte[] bytes){return parse(TaskRenew.parser(),bytes);}
@@ -63,5 +63,10 @@ public final class DataCodec {
     public static byte[] claimRequest(int slots){return TaskClaim.newBuilder().setFreeSlots(slots).build().toByteArray();}
     public static String jobText(byte[] bytes){return parse(Job.parser(),bytes).toString();}
     public static String jobsText(byte[] bytes){return parse(JobList.parser(),bytes).toString();}
-    public static byte[] jobs(DataState state){return JobList.newBuilder().addAllJobs(state.getJobsList()).build().toByteArray();}
+    public static byte[] jobBytes(Job job) { return jobView(job).toByteArray(); }
+    public static byte[] jobs(DataState state){return JobList.newBuilder().addAllJobs(state.getJobsList().stream().map(DataCodec::jobView).toList()).build().toByteArray();}
+    private static Job jobView(Job job) {
+        if (!job.getKind().equals("media.thumbnail.png.v1")) return job;
+        return job.toBuilder().clearInput().clearResult().build();
+    }
 }

@@ -202,6 +202,12 @@ def verify(runtime, root):
     newer = grant(key_file.read_bytes(), epoch=2)
     second_replica = grant(key_file.read_bytes(), epoch=2, node="replica-fixture-2")
     record = f"/v1/apps/{APP}/records/rollback-fixture"
+    thumbnail_job = f"/v1/apps/{APP}/jobs/fixture-thumbnail"
+    published_thumbnail = f"/v1/apps/{APP}/media/published/fixture-thumbnail"
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c63d81225f21f00050a0222a1fbdaf30000000049454e44ae426082"
+    )
     with process(database, sql_log) as server:
         wait(lambda: sql("SELECT 1"), server, "MariaDB", sql_log)
         sql("CREATE DATABASE fixture; CREATE DATABASE restored; USE fixture;" + checkpoint_schema
@@ -319,6 +325,12 @@ def verify(runtime, root):
             assert json.loads(conflict)["code"] == "IDEMPOTENCY_PAYLOAD_CONFLICT"
             sql(f"UPDATE fixture.idempotency_keys SET request_hash='{legacy_hash}'")
             request(record, 200, credential=operator, body=b"fixture checkpoint")
+            request(f"/v1/apps/{APP}/media/quarantine/fixture-png", 201, credential=operator, body=png,
+                    extra_headers={"Content-Type": "image/png"})
+            queued_thumbnail = request(thumbnail_job + "?kind=media.thumbnail.png.v1&input=fixture-png", 201,
+                                       credential=operator, body=b"", method="POST")
+            assert png not in queued_thumbnail
+            request(published_thumbnail, 404, credential=operator)
             duplicate = subprocess.run(launch, env={**env, "DATA_PORT": str(second)}, capture_output=True, timeout=12)
             assert duplicate.returncode and b"already has an owner" in duplicate.stderr
             sql("CREATE TRIGGER fixture.failure BEFORE INSERT ON fixture.idempotency_keys FOR EACH ROW "
@@ -337,6 +349,8 @@ def verify(runtime, root):
         with process(launch, restore_log, {**env, "DATA_MARIADB_DATABASE": "restored"}) as restored:
             wait(lambda: request("/healthz", 200), restored, "restored native data", restore_log)
             assert request(record, 200, credential=operator) == b"fixture checkpoint"
+            assert request(thumbnail_job, 200, credential=operator) == queued_thumbnail
+            request(published_thumbnail, 404, credential=operator)
             assert json.loads(request(SESSION, 200, session, newer)) == expected
             request(SESSION, 409, session, normal)
             request(SESSION, 200, rollback_session, newer)
@@ -348,7 +362,8 @@ def verify(runtime, root):
                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
             request(REFRESH, 503, credential=newer, method="POST", extra_headers={"X-Enois-Refresh-Token": new_refresh})
             assert sql(f"SELECT revoked_at IS NULL FROM restored.auth_sessions WHERE token='{new_hash}'").strip() == b"1"
-            print(f"Restored session rotation, logout replay, record and stale-grant fence in {time.monotonic() - started:.2f}s")
+            print("Restored session rotation, logout replay, record, thumbnail intent and stale-grant fence "
+                  f"in {time.monotonic() - started:.2f}s")
 
 
 def main():

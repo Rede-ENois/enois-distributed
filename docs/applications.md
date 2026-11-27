@@ -175,6 +175,22 @@ through the demo backend with the same test write authorization. Only an eligibl
 media processor receives the input. Candidates remain unpublished until the data
 plane validates them and commits publication with job completion.
 
+### Bounded PNG thumbnails
+
+`media.thumbnail.png.v1` creates a metadata-free PNG thumbnail with its
+longest edge at most 96 pixels. Inputs are static PNGs up to 64 KiB and
+1024 × 1024 pixels. Grant this capability to a trusted `media-processor`.
+Upload a source with `Content-Type: image/png` to `/media/quarantine/KEY`,
+then submit `POST /jobs/ID?kind=media.thumbnail.png.v1&input=KEY` with the
+existing write authority. The raw image stays in quarantine. Job responses
+carry status and omit the image bytes.
+
+The data node validates the returned thumbnail and publishes it under
+`/media/published/ID` with `Content-Type: image/png`. Replacing the source
+withdraws the previous thumbnail and invalidates an in-flight attempt.
+Submit a new job ID for the replacement revision. An expired helper attempt
+can be reassigned through the existing lease mechanism.
+
 Download directly from the trusted media HTTP path:
 
 ```bash
