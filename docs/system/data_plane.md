@@ -213,13 +213,18 @@ Networked access in MariaDB mode requires native HTTPS. Configure
 the service certificate or CA and continue to present their scoped grants.
 
 With `DATA_APP_ID=enois-backend`, native Data Access accepts version 1 session
-lookup and logout through `/internal/data/v1`. Both require a current trusted
-replica grant. The same MariaDB connection owns the workload fence, reads
-existing sessions, and commits logout revocation with its durable replay record.
+lookup, refresh and logout through `/internal/data/v1` with a current trusted
+replica grant. `POST /internal/data/v1/browser/refresh` revokes the old pair
+and inserts the new pair in one transaction. The database receives token
+hashes, and the browser receives the
+new tokens in Secure, HttpOnly cookies. The access and refresh lifetimes use
+`AUTH_ACCESS_TOKEN_TTL_MINUTES` (60) and `AUTH_REFRESH_TOKEN_TTL_DAYS` (30).
+Logout commits revocation and its replay record on the same MariaDB connection.
 That profile additionally needs read access to `auth_sessions`, `users`,
-`user_credentials`, `user_sanctions`, and `idempotency_keys`, update access to
-`auth_sessions`, and insert access to `idempotency_keys`. The browser readiness
-route stays unavailable while the remaining J6 operations are being ported.
+`user_credentials`, `user_sanctions`, and `idempotency_keys`, insert and update
+access to `auth_sessions`, and insert access to `idempotency_keys`. The browser
+readiness route stays unavailable while the remaining J6 operations are being
+ported.
 [J7 delivery plan](../backend-migration/04-delivery-plan.md#j7-data-ownership-and-cutover)
 
 ## Refinements to the original image

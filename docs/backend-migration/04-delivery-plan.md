@@ -1,7 +1,9 @@
 # 04 — Delivery plan
 
-The J6 functional slice passed on the development hosts on 2026-11-20. It used
-the temporary `DadosApplication` data owner. J7 follows the original
+The J6 functional slice passed on the development hosts on 2026-11-20 using
+the temporary `DadosApplication` data owner. J6 was accepted for the current
+development release after signup and login worked through Cloudflare on
+2026-11-27. J7 follows the original
 [trusted data-plane design](../system/data_plane.md), with native `enois-data`
 as the Data Access API and the Java backend as a trusted REST replica.
 [J7 architecture and tunnel setup](https://github.com/foxxocloud/enois-distributed-deploy/blob/main/docs/j7-architecture.md)
@@ -85,9 +87,10 @@ visibility and enrichment. Post publication resolves the user, checks panic
 mode, and commits the post, replay record and outbox together. Session routes
 resolve and rotate the existing tokens and preserve the repeated `Set-Cookie`
 headers. The native adapter's generic `/v1/apps/` operations exercise storage and
-task recovery. Native session lookup and logout use the existing identity and
-idempotency tables. The browser readiness route stays unavailable until native
-login, verification, refresh, and post operations pass the same contract.
+task recovery. Native session lookup, refresh rotation and logout use the
+existing identity and idempotency tables. The browser readiness route stays
+unavailable until native login, second-factor verification, registration and
+post operations pass the same contract.
 [Native verification](05-validation-and-transition.md#native-data-access-rehearsal) ·
 [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
 [Replica compatibility contract](03-integration-contracts.md#java-integration-slice)
