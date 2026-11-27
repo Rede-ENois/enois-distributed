@@ -1,0 +1,260 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import box.Environment
+import internal.data_access.DataCodec
+import internal.data_access.EnoisSessionCodec
+import internal.data_access.EnoisSignupChallenge
+import internal.data_access.EnoisSignupCodec
+import internal.data_access.EnoisSmtp
+import internal.data_access.EnoisTurnstile
+import internal.security.FailureWindows
+import internal.security.Tokens
+import internal.state.EnoisSessionStore
+import internal.state.EnoisSignupStore
+import internal.state.StateStore
+import java.lang.System
+import java.util.concurrent.locks.ReentrantLock
+import runtime.protocol.AccessLease
+
+class EnoisSignup {
+    private Bool enabled
+    private EnoisSignupChallenge challenge
+    private EnoisTurnstile turnstile
+    private EnoisSignupCodec form
+    private EnoisSmtp mail
+    private String origin
+    private FailureWindows auth
+    private FailureWindows hourly
+    private FailureWindows strikes
+    private FailureWindows cooldown
+    private FailureWindows notices
+    private Set<String> busy
+
+    public constructor(Bool identity, String factorKey, EnoisSmtp mail) {
+        this.enabled = identity && Environment.text("DATA_ENOIS_SIGNUP_ENABLED", "false") == "true"
+        this.mail = mail
+        var origin = ""
+        var site = ""
+        var secretFile = ""
+        var patterns = ""
+        if (identity) {
+            origin = Environment.text("DATA_ENOIS_FRONTEND_ORIGIN", "")
+            site = Environment.text("DATA_ENOIS_TURNSTILE_SITE_KEY", "")
+            secretFile = Environment.text("DATA_ENOIS_TURNSTILE_SECRET_FILE", "")
+            patterns = Environment.text("DATA_ENOIS_SUSPICIOUS_SIGNUP_NAMES", "probe")
+        }
+        this.origin = EnoisSmtp.frontendOrigin(origin)
+        this.challenge = new EnoisSignupChallenge(factorKey)
+        this.turnstile = new EnoisTurnstile(site, secretFile, this.origin)
+        this.form = new EnoisSignupCodec(patterns)
+        this.auth = new FailureWindows(60000L)
+        this.hourly = new FailureWindows(3600000L)
+        this.strikes = new FailureWindows(600000L)
+        this.cooldown = new FailureWindows(1800000L)
+        this.notices = new FailureWindows(900000L)
+        this.busy = setOf<String>()
+        if (this.enabled && (this.origin.isEmpty() || !mail.configured()
+                || (!this.turnstile.configured() && !this.challenge.configured()))) {
+            throw "DATA_INPUT: native signup requires SMTP, a frontend origin and a CAPTCHA provider"
+        }
+    }
+
+    public Byte[] config(HttpRequest request) {
+        if (request.getMethod() != "GET") { return this.method() }
+        if (this.turnstile.configured()) { return EnoisSignupCodec.config("TURNSTILE", this.turnstile.siteKey()) }
+        if (this.challenge.configured()) { return EnoisSignupCodec.config("CHALLENGE", "") }
+        return EnoisSignupCodec.config("NONE", "")
+    }
+
+    public Byte[] issue(HttpRequest request) {
+        if (request.getMethod() != "GET") { return this.method() }
+        if (!this.enabled) { return this.disabled() }
+        if (!this.challenge.configured()) {
+            return EnoisSessionCodec.error(404, "NOT_FOUND", "Desafio de cadastro indisponivel.")
+        }
+        var ip = EnoisSessionCodec.ingressAddress(request)
+        if (ip.isEmpty()) { return this.missingIngress() }
+        var key = "challenge:" + ip
+        var clock = System.nanoTime() / 1000000L
+        if (this.auth.count("issue", clock) >= 300 || this.hourly.count(key, clock) >= 30) {
+            return EnoisSessionCodec.verificationRateLimited()
+        }
+        this.auth.record("issue", clock)
+        this.hourly.record(key, clock)
+        return this.challenge.issue(request, System.currentTimeMillis())
+    }
+
+    public Byte[] register(StateStore state, EnoisSessionStore sessions, HttpRequest request, AccessLease actor,
+                           ReentrantLock lock) {
+        if (request.getMethod() != "POST") { return this.method() }
+        if (request.getBody().size() > 16384) {
+            return EnoisSessionCodec.error(413, "PAYLOAD_TOO_LARGE", "Requisicao de cadastro excede o limite.")
+        }
+        var ip = EnoisSessionCodec.ingressAddress(request)
+        if (ip.isEmpty()) { return this.missingIngress() }
+        var clock = System.nanoTime() / 1000000L
+        if (this.auth.count("all", clock) >= 300) { return EnoisSessionCodec.rateLimited() }
+        this.auth.record("all", clock)
+        if (sessions.secondFactor().blockedIp(ip)) {
+            return EnoisSessionCodec.error(403, "IP_BLOCKED", "Este endereco de rede esta bloqueado pela moderacao.")
+        }
+        var input = EnoisSignupCodec.input(request)
+        if (input == null) { return EnoisSessionCodec.error(400, "BAD_REQUEST", "Corpo de cadastro invalido.") }
+        var device = EnoisSessionCodec.deviceFingerprint(request)
+        if (this.refused(input.name(), ip, device, clock)) {
+            return EnoisSessionCodec.error(403, "SIGNUP_REFUSED", "Nao foi possivel criar a conta agora. Tente novamente mais tarde.")
+        }
+        if (!this.enabled) { return this.disabled() }
+        var email = input.email()
+        if (!input.website().trim().isEmpty()) {
+            return EnoisSessionCodec.commandResponse(201, EnoisSignupCodec.result(email, true))
+        }
+        if (!EnoisSignupCodec.validEmail(email)) { return EnoisSessionCodec.error(400, "INVALID_EMAIL", "Email invalido.") }
+        var key = DataCodec.header(request, "Idempotency-Key").trim()
+        if (key.isEmpty() || key.length > 255) {
+            return EnoisSessionCodec.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key obrigatoria.")
+        }
+        var store = sessions.signup()
+        var hash = EnoisSignupCodec.requestHash(email)
+        if (this.busy.contains(email)) { return this.inProgress() }
+        var prior = store.prior(email, key)
+        if (prior != null) {
+            if (prior.hash() != hash) {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_PAYLOAD_CONFLICT", "Idempotency-Key reutilizada com payload diferente.")
+            }
+            if (prior.status() == "PROCESSING") { return this.inProgress() }
+            if (prior.status() == "FAILED") {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_FAILED", "Comando anterior falhou.")
+            }
+            return EnoisSessionCodec.commandResponse(prior.code(), prior.body())
+        }
+        if (!this.admit(ip, device, clock)) { return EnoisSessionCodec.verificationRateLimited() }
+        if (input.name().isEmpty() || input.name().length > 120) {
+            return EnoisSessionCodec.error(400, "INVALID_SIGNUP", "Informe um nome com ate 120 caracteres.")
+        }
+        if (!input.acceptedTerms()) {
+            return EnoisSessionCodec.error(400, "TERMS_NOT_ACCEPTED", "E necessario aceitar os termos de uso.")
+        }
+        var weak = EnoisSignupCodec.weakPassword(input.password())
+        if (!weak.isEmpty()) { return EnoisSessionCodec.error(400, "WEAK_PASSWORD", weak) }
+        var age = EnoisSignupCodec.birthDateError(input.birthDate())
+        if (age == "BIRTH_DATE_REQUIRED") {
+            return EnoisSessionCodec.error(400, age, "Informe a data de nascimento para criar a conta.")
+        }
+        if (age == "MINIMUM_AGE") {
+            return EnoisSessionCodec.error(400, "INVALID_BIRTH_DATE", "A idade minima para criar conta e 16 anos.")
+        }
+        if (!age.isEmpty()) { return EnoisSessionCodec.error(400, age, "Data de nascimento invalida (use aaaa-mm-dd).") }
+
+        var nonce = ""
+        var now = System.currentTimeMillis()
+        var expires = now + 300000L
+        if (this.turnstile.configured()) {
+            var token = input.turnstileToken()
+            if (token.isEmpty()) {
+                return EnoisSessionCodec.error(403, "TURNSTILE_REQUIRED", "Verificacao anti-bot obrigatoria.")
+            }
+            nonce = DataCodec.hash(token)
+            if (store.usedProof(nonce, now)) { return this.reused() }
+            this.busy.add(email)
+            var status = 0
+            lock.unlock()
+            try { status = this.turnstile.verify(token, ip) } finally {
+                lock.lock()
+                this.busy.remove(email)
+            }
+            if (status == 403) { return EnoisSessionCodec.error(403, "TURNSTILE_FAILED", "Verificacao anti-bot falhou.") }
+            if (status != 200) {
+                return EnoisSessionCodec.error(503, "TURNSTILE_UNAVAILABLE", "Verificacao anti-bot indisponivel.")
+            }
+            requireCurrentDataGrant(state, actor)
+        } else {
+            var proof = this.challenge.verify(input.challengeId(), input.challengeAnswer(), request, now)
+            if (!proof.error().isEmpty()) { return this.proofError(proof.error()) }
+            nonce = proof.nonce()
+            expires = proof.expiresAt()
+            if (store.usedProof(nonce, now)) { return this.reused() }
+        }
+
+        var account = store.account(email, EnoisSignupCodec.canonicalEmail(email))
+        var recipient = account.recipient()
+        var notice = account.registered() && !recipient.isEmpty() && this.notices.count(recipient, clock) < 5
+        var send = !account.registered() || notice
+        var rawToken = "verify_" + Tokens.generate(48)
+        var password = this.form.passwordHash(input.password())
+        var pending = EnoisSignupStore.pending(email, input.name(), input.birthDate(), password, DataCodec.hash(rawToken))
+        var response = EnoisSignupCodec.result(email, !send)
+        if (!store.begin(email, key, hash, response, pending, !account.registered(), nonce, expires, System.currentTimeMillis())) {
+            return this.reused()
+        }
+        if (send && this.deliver(email, recipient, rawToken, notice, clock, lock)) {
+            response = EnoisSignupCodec.result(email, true)
+            store.delivered(email, key, response)
+        }
+        return EnoisSessionCodec.commandResponse(201, response)
+    }
+
+    private Bool deliver(String email, String recipient, String token, Bool notice, Long clock, ReentrantLock lock) {
+        if (notice) { this.notices.record(recipient, clock) }
+        this.busy.add(email)
+        lock.unlock()
+        try {
+            if (notice) { return this.mail.sendSignupNotice(recipient, this.origin) }
+            return this.mail.sendVerification(email, this.origin, token)
+        } finally {
+            lock.lock()
+            this.busy.remove(email)
+        }
+    }
+
+    private Bool admit(String ip, String device, Long clock) {
+        var network = "signup:" + ip
+        var browser = "device:" + DataCodec.hash(device)
+        if (this.hourly.count(network, clock) >= 5 || (!device.isEmpty() && this.hourly.count(browser, clock) >= 10)) {
+            return false
+        }
+        this.hourly.record(network, clock)
+        if (!device.isEmpty()) { this.hourly.record(browser, clock) }
+        return true
+    }
+
+    private Bool refused(String name, String ip, String device, Long clock) {
+        var network = "ip:" + ip
+        var pair = ip + "|" + DataCodec.hash(device)
+        if (!device.isEmpty() && (this.cooldown.count(network, clock) > 0 || this.cooldown.count(pair, clock) > 0)) { return true }
+        if (!this.form.refusedName(name)) { return false }
+        this.strikes.record(network, clock)
+        this.strikes.record(pair, clock)
+        if (this.strikes.count(network, clock) >= 6) { this.cooldown.record(network, clock); this.strikes.clear(network) }
+        if (this.strikes.count(pair, clock) >= 3) { this.cooldown.record(pair, clock); this.strikes.clear(pair) }
+        return true
+    }
+
+    private Byte[] proofError(String code) {
+        if (code == "SIGNUP_CAPTCHA_REQUIRED") {
+            return EnoisSessionCodec.error(400, code, "Resolva a verificacao de seguranca para criar a conta.")
+        }
+        if (code == "SIGNUP_CAPTCHA_TOO_FAST") {
+            return EnoisSessionCodec.error(400, code, "Espere um instante antes de enviar a resposta.")
+        }
+        if (code == "SIGNUP_CAPTCHA_EXPIRED") {
+            return EnoisSessionCodec.error(400, code, "A verificacao de seguranca expirou. Recarregue e tente de novo.")
+        }
+        return EnoisSessionCodec.error(400, code, "Verificacao de seguranca invalida. Recarregue e tente de novo.")
+    }
+
+    private Byte[] method() { return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.") }
+    private Byte[] missingIngress() { return EnoisSessionCodec.error(503, "INGRESS_CONTEXT_REQUIRED", "Origem de rede indisponivel.") }
+    private Byte[] disabled() { return EnoisSessionCodec.error(403, "SIGNUP_DISABLED", "Os cadastros estao fechados no momento.") }
+    private Byte[] reused() { return EnoisSessionCodec.error(400, "SIGNUP_CAPTCHA_REUSED", "Esta verificacao ja foi usada.") }
+    private Byte[] inProgress() { return EnoisSessionCodec.error(409, "IDEMPOTENCY_IN_PROGRESS", "Comando ainda em processamento.") }
+}
+
+void requireCurrentDataGrant(StateStore state, AccessLease actor) {
+    if (actor.getExpiresUnixMs() <= System.currentTimeMillis()) { throw "DATA_AUTH: expired data grant" }
+    var fence = DataCodec.fence(DataCodec.state(state.read().value()), actor.getNodeId())
+    if (DataCodec.compare(actor, fence) != 0 || actor.getSessionId() != fence.getSessionId()) {
+        throw "DATA_CONFLICT: workload generation replaced"
+    }
+}

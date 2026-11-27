@@ -204,8 +204,11 @@ with the intended `DATA_APP_ID`, `1`, `0`, and an empty blob. The runtime accoun
 needs `SELECT` and `UPDATE` on that table. The data node reads
 `DATA_MARIADB_HOST`, `DATA_MARIADB_PORT` (default `3306`),
 `DATA_MARIADB_DATABASE`, `DATA_MARIADB_USER`, `DATA_MARIADB_PASSWORD_FILE`
-(mode `0600`), and `DATA_MARIADB_CA_FILE`. The adapter requires verified TLS.
-[Connector/J TLS configuration](https://mariadb.com/docs/connectors/mariadb-connector-j/using-tls-ssl-with-mariadb-java-connector)
+(mode `0600`), and `DATA_MARIADB_CA_FILE`. The adapter requires verified TLS
+and sets the MariaDB connection and session to UTC for compatibility with
+the Java data owner's session and publication timestamps.
+[Connector/J TLS configuration](https://mariadb.com/docs/connectors/mariadb-connector-j/using-tls-ssl-with-mariadb-java-connector) ·
+[Connector/J timezone settings](https://mariadb.com/docs/connectors/mariadb-connector-j/about-mariadb-connector-j)
 
 Networked access in MariaDB mode requires native HTTPS. Configure
 `DATA_TLS_KEYSTORE_FILE` with a private `0600` PKCS#12 identity and
@@ -252,8 +255,33 @@ on `two_factor_challenges` and `password_reset_tokens`, and inserts on
 `idempotency_keys`, `known_devices` and `notifications`. Email verification and
 resend also require inserts and updates on `users` and `email_verification_tokens`,
 inserts on `user_credentials`, and updates and deletes on `pending_signups`.
-Browser readiness stays gated on native signup, post operations and a full J6
-acceptance pass.
+
+The native browser configuration, signup challenge and signup routes are
+`/internal/data/v1/browser/config`, `/internal/data/v1/browser/signup-challenge`
+and `/internal/data/v1/browser/signup`. Set `DATA_ENOIS_SIGNUP_ENABLED=true`
+along with the SMTP settings and HTTPS frontend origin to allow registration.
+The built-in challenge uses `DATA_ENOIS_ENCRYPTION_KEY_FILE`. To select
+Turnstile, configure `DATA_ENOIS_TURNSTILE_SITE_KEY` and
+`DATA_ENOIS_TURNSTILE_SECRET_FILE`. Native Data Access records the challenge
+nonce, pending signup and replay receipt in one transaction. The database
+account also needs reads, inserts and deletes on `signup_challenge_nonces`,
+inserts on `pending_signups` and updates on `idempotency_keys`.
+[Turnstile server-side validation](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/)
+
+The J6 text slice uses `POST /internal/data/v1/posts` and
+`GET /internal/data/v1/posts/{id}`. It serves standalone public `INSIGHT` posts
+without attachments and applies author and viewer restrictions to that slice.
+Post publication requires a valid session and checks panic mode, age and parental
+consent, sanctions, account age, and recent publication limits. The post, tags,
+outbox event and replay receipt commit together. The database account needs
+reads on `posts`, `post_tags`, `post_media`, `post_reposts`, `reactions`,
+`user_blocks`, `user_mutes`, `parental_links` and `system_flags`. It needs
+inserts on `posts`, `post_tags` and `outbox_events` for this slice.
+
+`DATA_ENOIS_J6_PREVIEW_ENABLED=true` enables the protected browser readiness
+probe for a migrated MariaDB schema. Use this for the isolated J6 browser
+rehearsal. The browser and failover evidence, the remaining post formats and
+frontend routes, and the one-owner deployment handoff gate the live cutover.
 [J7 delivery plan](../backend-migration/04-delivery-plan.md#j7-data-ownership-and-cutover)
 
 ## Refinements to the original image

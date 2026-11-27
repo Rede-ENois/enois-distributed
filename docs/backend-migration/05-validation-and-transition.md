@@ -23,6 +23,28 @@ The H2 test uses the real Java storage code and has no SQL listener. MariaDB
 11.4, replica network-denial rules, a production-compatible proxy, and a
 browser running the real frontend remain staging acceptance checks.
 
+Run the same browser contract against the packaged native data owner by
+passing `--native-mariadb` in place of `--h2-jar`. The harness initializes a
+disposable MariaDB schema with the backend JAR's Flyway migrations, stops the
+bootstrap process, and starts native `enois-data`. The same gateway and three
+Java replicas exercise signup, cookies, publication, readback, and spare
+takeover. The native run also exercises panic mode, age and consent, viewer
+blocks and non-public or expired posts, and rollback on an outbox insert failure.
+
+On November 27, 2026, the gateway browser-contract rehearsal passed against the
+native owner on disposable MariaDB 13.0 using all 324 packaged Flyway migrations.
+It verified a spare takeover and one durable `PostPublished` event after replay.
+The Java/H2 regression passed on the same platform build. A representative
+development database, the real frontend, and the deployment handoff remain
+separate acceptance checks.
+
+The rollback rehearsal also passed with MariaDB at UTC−03:00 and both data
+owners using UTC JDBC sessions. After native Data Access stopped, the Java
+owner served the native-issued session, read the post and replayed the same
+publication receipt without creating a second outbox event. A new session
+issued by the Java owner retained its configured one-hour lifetime. Use
+the same connection timezone settings in the Java rollback unit.
+
 ### Native Data Access rehearsal
 
 `scripts/test-native-mariadb.py` starts a disposable MariaDB instance and the
@@ -57,6 +79,9 @@ of old links, the configured HTTPS verification URL, and rejection of a stale
 workload grant after SMTP delivery. Restoring the backup preserves the new
 account and the consumed legacy proof. A failed session insert rolls back
 activation and leaves the pending confirmation link usable after recovery.
+The signup rehearsal checks rate and account rules, one-time proof consumption,
+and replay during SMTP delivery, from another replica, and after database
+restore.
 It requires `mariadb-install-db`, `mariadbd`, `mariadb`, `mariadb-dump` and
 `openssl` on the local test machine.
 

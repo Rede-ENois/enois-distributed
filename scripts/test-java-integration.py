@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""J6 process acceptance with genuine Java launchers, HTTPS and a persistent H2 fixture."""
+"""J6 process acceptance with HTTPS, Java replicas and either H2 or native MariaDB."""
 import argparse
 import base64
 from contextlib import ExitStack, closing
@@ -88,18 +88,21 @@ class GatewayProxy(BaseHTTPRequestHandler):
 
 def signup_mail_token(relay, expected_origin):
     message = message_from_bytes(relay.messages.get(timeout=5), policy=policy.default)
-    html = message.get_body(preferencelist=("html",)).get_content()
-    link = re.search(r'href="([^"]+/auth/verify\?token=[^"]+)"', html)
+    content = message.get_body(preferencelist=("html", "plain")).get_content()
+    link = re.search(r'https://[^\s"<>]+/auth/verify\?token=[\w-]+', content)
     assert link, "the signup email did not contain a confirmation link"
-    url = urlsplit(link.group(1))
+    url = urlsplit(link.group())
     assert url.scheme + "://" + url.netloc == expected_origin
     return parse_qs(url.query)["token"][0]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for argument in ("runtime", "replica-jar", "data-jar", "h2-jar", "java", "etcd"):
+    for argument in ("runtime", "replica-jar", "data-jar", "java", "etcd"):
         parser.add_argument("--" + argument, required=True, type=lambda path: Path(path).resolve(strict=True))
+    database = parser.add_mutually_exclusive_group(required=True)
+    database.add_argument("--h2-jar", type=lambda path: Path(path).resolve(strict=True))
+    database.add_argument("--native-mariadb", action="store_true")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="ej6-", dir=Path("/tmp").resolve()))
     cert, tls_key, trust, pin = fixture_certificate(root, args.java)
@@ -150,21 +153,101 @@ def main():
                     "--spring.mail.host=127.0.0.1", f"--spring.mail.port={mail.server_address[1]}",
                     f"--spring.mail.username={mail_user}", "--spring.mail.properties.mail.smtp.ssl.checkserveridentity=true",
                     f"--rede.dados.chave-arquivo={root / 'data.key'}", *java_tls]
-    data_env = {"MAIL_PASSWORD": mail_password,
-                "REDE_SECURITY_ENCRYPTION_KEY": base64.b64encode(secrets.token_bytes(32)).decode()}
+    factor_key = base64.b64encode(secrets.token_bytes(32)).decode()
+    data_env = {"MAIL_PASSWORD": mail_password, "REDE_SECURITY_ENCRYPTION_KEY": factor_key}
 
     def data_ready():
         process = processes["data"]
         assert process.poll() is None, f"data exited, see {root / 'data.log'}"
         return "Started DadosApplication" in (root / "data.log").read_text()
 
+    def bootstrap_mariadb():
+        def private_file(name, value):
+            path = root / name
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+                output.write(value + "\n")
+            return path
+
+        mariadb_port, = ports(1)
+        socket_path = root / "maria.sock"
+        datadir = root / "maria"
+        execute(["mariadb-install-db", "--no-defaults", f"--datadir={datadir}",
+                 "--auth-root-authentication-method=normal", "--skip-test-db"])
+        start("mariadb", ["mariadbd", "--no-defaults", f"--datadir={datadir}", f"--socket={socket_path}",
+                           f"--pid-file={root / 'maria.pid'}", f"--port={mariadb_port}", "--bind-address=127.0.0.1",
+                           "--skip-name-resolve", "--default-time-zone=-03:00", f"--ssl-cert={cert}", f"--ssl-key={tls_key}"])
+        command = ["mariadb", "--no-defaults", f"--socket={socket_path}", "-u", "root", "-N", "-B"]
+
+        def sql(source):
+            return execute(command, input=source, text=True).stdout
+
+        wait_until(lambda: sql("SELECT 1"), "disposable MariaDB")
+        password = secrets.token_hex(32)
+        sql("CREATE DATABASE j6 CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;"
+            f"CREATE USER 'j6_owner'@'127.0.0.1' IDENTIFIED BY '{password}' REQUIRE SSL;"
+            "GRANT ALL ON j6.* TO 'j6_owner'@'127.0.0.1';")
+        url = (f"jdbc:mariadb://127.0.0.1:{mariadb_port}/j6?sslMode=verify-full&serverSslCert={cert}"
+               "&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&preserveInstants=true")
+        bootstrap = [item for item in data_command if not str(item).startswith(("-Dloader.path", "--spring.profiles.",
+                                                                                 "--spring.datasource.url="))]
+        bootstrap += ["--spring.profiles.active=hml", f"--spring.datasource.url={url}",
+                      "--spring.datasource.username=j6_owner", "--spring.flyway.enabled=true",
+                      "--spring.jpa.hibernate.ddl-auto=validate", "--rede.dados.outbox-enabled=false",
+                      "--rede.media.nsfw.enabled=false"]
+        start("data", bootstrap, data_env | {"DB_PASSWORD": password})
+        wait_until(data_ready, "MariaDB Flyway migrations applied", timeout=150)
+        stop("data")
+        (root / "data.log").rename(root / "schema-bootstrap.log")
+        schema = (Path(__file__).resolve().parent / "sql/enois-data-mariadb-v1.sql").read_text()
+        sql("USE j6;" + schema + "INSERT INTO enois_data_state VALUES ('enois-backend', 1, 0, '');")
+        native_password = secrets.token_hex(32)
+        native_user = "'j6_native'@'127.0.0.1'"
+        sql(f"CREATE USER {native_user} IDENTIFIED BY '{native_password}' REQUIRE SSL;"
+            f"GRANT SELECT ON j6.* TO {native_user};")
+        for table, privileges in {
+            "enois_data_state": "UPDATE", "auth_sessions": "INSERT, UPDATE",
+            "idempotency_keys": "INSERT, UPDATE", "users": "INSERT, UPDATE", "user_credentials": "INSERT",
+            "pending_signups": "INSERT, UPDATE, DELETE", "email_verification_tokens": "INSERT, UPDATE",
+            "signup_challenge_nonces": "INSERT, DELETE", "two_factor_challenges": "INSERT, UPDATE, DELETE",
+            "user_two_factor_secrets": "UPDATE", "two_factor_backup_codes": "UPDATE",
+            "password_reset_tokens": "INSERT, DELETE", "known_devices": "INSERT", "notifications": "INSERT",
+            "posts": "INSERT", "post_tags": "INSERT", "outbox_events": "INSERT",
+        }.items():
+            sql(f"GRANT {privileges} ON j6.{table} TO {native_user};")
+        p12 = root / "data.p12"
+        p12_secret = private_file("data-p12-password", secrets.token_hex(32))
+        execute(["openssl", "pkcs12", "-export", "-in", cert, "-inkey", tls_key, "-out", p12,
+                 "-passout", f"file:{p12_secret}"])
+        p12.chmod(0o600)
+        settings = {
+            "JAVA_TOOL_OPTIONS": env["JAVA_TOOL_OPTIONS"] + " " + " ".join(java_trust),
+            "DATA_APP_ID": "enois-backend", "DATA_STORE": "mariadb", "DATA_HOST": "127.0.0.1", "DATA_PORT": str(data),
+            "DATA_KEY_FILE": str(root / "data.key"), "DATA_TLS_KEYSTORE_FILE": str(p12),
+            "DATA_TLS_KEYSTORE_PASSWORD_FILE": str(p12_secret),
+            "DATA_OPERATOR_TOKEN_FILE": str(private_file("data-operator", admin)),
+            "DATA_MARIADB_HOST": "127.0.0.1", "DATA_MARIADB_PORT": str(mariadb_port), "DATA_MARIADB_DATABASE": "j6",
+            "DATA_MARIADB_USER": "j6_native", "DATA_MARIADB_CA_FILE": str(cert),
+            "DATA_MARIADB_PASSWORD_FILE": str(private_file("data-password", native_password)),
+            "DATA_ENOIS_ENCRYPTION_KEY_FILE": str(private_file("data-application-key", factor_key)),
+            "DATA_ENOIS_SMTP_HOST": "127.0.0.1", "DATA_ENOIS_SMTP_PORT": str(mail.server_address[1]),
+            "DATA_ENOIS_SMTP_USERNAME": mail_user, "DATA_ENOIS_SMTP_PASSWORD_FILE": str(private_file("mail-password", mail_password)),
+            "DATA_ENOIS_FRONTEND_ORIGIN": origin, "DATA_ENOIS_SIGNUP_ENABLED": "true",
+            "DATA_ENOIS_J6_PREVIEW_ENABLED": "true",
+        }
+        rollback = ["--spring.flyway.enabled=false" if item == "--spring.flyway.enabled=true" else item
+                    for item in bootstrap]
+        return sql, settings, rollback, data_env | {"DB_PASSWORD": password}
+
     proxy = None
     print(f"J6 logs: {root}", flush=True)
     try:
-        start("data", data_command, data_env)
-        wait_until(data_ready, "data schema initialized")
-        stop("data")
-        (root / "data.log").unlink()
+        if args.native_mariadb:
+            sql, native_settings, rollback_command, rollback_env = bootstrap_mariadb()
+        else:
+            start("data", data_command, data_env)
+            wait_until(data_ready, "data schema initialized")
+            stop("data")
+            (root / "data.log").unlink()
         account = "j6-browser@example.invalid"
         password = secrets.token_urlsafe(24)
         salt = secrets.token_bytes(16)
@@ -176,11 +259,23 @@ def main():
                         f"'{account}',false,false,timestamp '2020-01-01 00:00:00',current_timestamp,current_timestamp, date '1990-01-01');\n"
                         "insert into user_credentials (user_id,email,password_hash,created_at,updated_at) "
                         f"values ('j6-user','{account}','120000:{salt_text}:{digest_text}',current_timestamp,current_timestamp);\n")
-        execute([args.java, "-cp", args.h2_jar, "org.h2.tools.RunScript", "-url", db_url,
-                 "-user", "sa", "-script", seed])
+        if args.native_mariadb:
+            sql("USE j6;" + seed.read_text())
+            start("data", [runtime / "enois-data"], native_settings)
+            probe = build_opener(HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))))
+
+            def native_ready():
+                assert processes["data"].poll() is None, f"native data exited, see {root / 'data.log'}"
+                with closing(probe.open(data_endpoint + "/healthz", timeout=3)) as reply:
+                    return reply.status == 200
+
+            wait_until(native_ready, "native data ready with fixture")
+        else:
+            execute([args.java, "-cp", args.h2_jar, "org.h2.tools.RunScript", "-url", db_url,
+                     "-user", "sa", "-script", seed])
+            start("data", data_command, data_env)
+            wait_until(data_ready, "data restarted with fixture")
         seed.unlink()
-        start("data", data_command, data_env)
-        wait_until(data_ready, "data restarted with fixture")
 
         start("etcd", [args.etcd, "--name", "j6", "--data-dir", str(root / "etcd"),
                        "--listen-client-urls", network, "--advertise-client-urls", network,
@@ -326,10 +421,40 @@ def main():
         assert next(cookie.value for cookie in jar if cookie.name == "enois_refresh") != old_refresh
         request("/auth/refresh", 401, "POST", b"", auth_headers | {"Cookie": "enois_refresh=" + old_refresh}, bare)
 
-        publication = b'{"type":"INSIGHT","content":"Publicacao do ensaio J6","topic":"TECNOLOGIA"}'
+        publication = b'{"type":"INSIGHT","content":"Publicacao do ensaio J6","topic":"TECNOLOGIA","tags":["fixture"]}'
         idem = auth_headers | {"Idempotency-Key": secrets.token_hex(16)}
+        if args.native_mariadb:
+            sql("INSERT INTO j6.system_flags VALUES ('panic_mode','true',CURRENT_TIMESTAMP)")
+            _, panic = request("/feed/posts", 429, "POST", publication, idem)
+            assert json.loads(panic)["code"] == "PANIC_MODE"
+            sql("UPDATE j6.system_flags SET flag_value='false' WHERE name='panic_mode';"
+                "UPDATE j6.users SET birth_date=NULL WHERE id='j6-user'")
+            _, missing_age = request("/feed/posts", 403, "POST", publication, idem)
+            assert json.loads(missing_age)["code"] == "BIRTH_DATE_REQUIRED"
+            sql("UPDATE j6.users SET birth_date=DATE_SUB(CURRENT_DATE,INTERVAL 17 YEAR) WHERE id='j6-user'")
+            _, age = request("/feed/posts", 403, "POST", publication, idem)
+            assert json.loads(age)["code"] == "PARENTAL_CONSENT_REQUIRED"
+            sql("UPDATE j6.users SET birth_date='1990-01-01' WHERE id='j6-user'")
         writes, result = request("/feed/posts", 201, "POST", publication, idem)
-        post = "/feed/posts/" + json.loads(result)["id"]
+        post_id = json.loads(result)["id"]
+        post = "/feed/posts/" + post_id
+        if args.native_mariadb:
+            assert re.fullmatch(r"post_[a-f0-9]{32}", post_id)
+            _, long_view = request(post, 200)
+            view = json.loads(long_view)
+            assert view["authorUsername"] == "j6-user" and view["tags"] == ["fixture"]
+            registration_id = json.loads(registered_session)["id"]
+            assert re.fullmatch(r"user_[a-f0-9]{32}", registration_id)
+            sql("INSERT INTO j6.user_blocks (blocker_id,blocked_id,created_at)"
+                f" VALUES ('j6-user','{registration_id}',CURRENT_TIMESTAMP)")
+            request(post, 404, client=registration)
+            sql(f"DELETE FROM j6.user_blocks WHERE blocker_id='j6-user' AND blocked_id='{registration_id}';"
+                f"UPDATE j6.posts SET visibility='CONNECTIONS' WHERE id='{post_id}'")
+            request(post, 404, client=bare)
+            sql(f"UPDATE j6.posts SET visibility='PUBLIC',expires_at=DATE_SUB(CURRENT_TIMESTAMP,INTERVAL 1 SECOND)"
+                f" WHERE id='{post_id}'")
+            request(post, 404, client=bare)
+            sql(f"UPDATE j6.posts SET expires_at=NULL WHERE id='{post_id}'")
         writer = writes["X-Enois-Worker"]
         other, = initial - {writer}
 
@@ -364,13 +489,59 @@ def main():
         request("/auth/me", 401)
         request("/auth/me", 401, headers={"X-Session-Token": access}, client=bare)
         request(post, 200)
+        if args.native_mariadb:
+            request("/auth/login", 200, "POST",
+                    json.dumps({"email": account, "password": password}).encode(), auth_headers)
+            request("/auth/me", 200)
+            sql("CREATE TRIGGER j6.outbox_failure BEFORE INSERT ON j6.outbox_events FOR EACH ROW "
+                "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
+            failed_idem = auth_headers | {"Idempotency-Key": "publication-db-failure"}
+            request("/feed/posts", 503, "POST", publication.replace(b"ensaio", b"rollback"), failed_idem)
+            assert sql("SELECT COUNT(*) FROM j6.posts WHERE author_id='j6-user'").strip() == "1"
+            assert sql("SELECT COUNT(*) FROM j6.idempotency_keys WHERE idempotency_key='publication-db-failure'").strip() == "0"
+            sql("DROP TRIGGER j6.outbox_failure")
         stop("data")
-        counts = execute([args.java, "-cp", args.h2_jar, "org.h2.tools.Shell", "-url", db_url, "-user", "sa",
-                          "-password", "", "-sql",
-                          "select count(*) as POST_EVENTS from outbox_events e join posts p on e.aggregate_id=p.id "
-                          "where p.author_id='j6-user' and e.event_type='PostPublished'"], text=True).stdout
-        assert counts.splitlines()[1].strip() == "1", "publication produced more than one outbox event"
-        print("J6 H2 passed: verified signup, session lifecycle, publication, spare takeover and durable replay")
+        count_query = ("select count(*) as POST_EVENTS from outbox_events e join posts p on e.aggregate_id=p.id "
+                       "where p.author_id='j6-user' and e.event_type='PostPublished'")
+        if args.native_mariadb:
+            count = sql("USE j6;" + count_query).strip()
+            (root / "data.log").rename(root / "native-data.log")
+            start("data", rollback_command, rollback_env)
+            wait_until(data_ready, "previous Java data owner restarted")
+            rollback_error = None
+
+            def old_owner_ready():
+                nonlocal rollback_error
+                try:
+                    _, body = request("/auth/me", 200)
+                    return json.loads(body)["id"] == "j6-user"
+                except AssertionError as failure:
+                    rollback_error = failure
+                    return False
+
+            try:
+                wait_until(old_owner_ready, "Java data owner reads the native session")
+            except AssertionError as failure:
+                raise AssertionError(f"{failure}. Last response: {rollback_error}") from failure
+            _, rollback_post = request(post, 200)
+            assert json.loads(rollback_post)["id"] == post_id
+            _, rollback_replay = request("/feed/posts", 201, "POST", publication, idem)
+            assert rollback_replay == result and sql("USE j6;" + count_query).strip() == "1"
+            request("/auth/login", 200, "POST",
+                    json.dumps({"email": account, "password": password}).encode(), auth_headers)
+            issued = next(cookie.value for cookie in jar if cookie.name == "enois_session")
+            digest = hashlib.sha256(issued.encode()).hexdigest()
+            expiry = sql("SELECT UNIX_TIMESTAMP(expires_at)-UNIX_TIMESTAMP() FROM j6.auth_sessions "
+                         f"WHERE token='{digest}'")
+            assert 3500 < int(expiry) <= 3600, "Java rollback wrote the session deadline in the wrong time zone"
+            print("Java rollback served the native session, post and publication receipt without a duplicate event")
+        else:
+            counts = execute([args.java, "-cp", args.h2_jar, "org.h2.tools.Shell", "-url", db_url, "-user", "sa",
+                              "-password", "", "-sql", count_query], text=True).stdout
+            count = counts.splitlines()[1].strip()
+        assert count == "1", "publication produced more than one outbox event"
+        owner = "native MariaDB" if args.native_mariadb else "Java/H2"
+        print(f"J6 browser acceptance with {owner} passed: signup, sessions, publication, spare takeover and replay")
     finally:
         if proxy is not None:
             proxy.shutdown()

@@ -239,8 +239,12 @@ public final class EnoisSessionCodec {
                 + "; Expires=" + expires + "; Secure; HttpOnly; SameSite=" + sameSite;
     }
 
-    private static byte[] response(int status, Object body) {
+    static byte[] response(int status, Object body) {
         return json(status, JSON.toJson(body)).build().toByteArray();
+    }
+
+    public static byte[] commandResponse(int status, String body) {
+        return json(status, body).build().toByteArray();
     }
 
     private static HttpResponse.Builder json(int status, String body) {
