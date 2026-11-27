@@ -12,7 +12,10 @@ public final class Tokens {
     private static final SecureRandom RANDOM = new SecureRandom();
     private Tokens() {}
     public static String generate() {
-        byte[] bytes = new byte[32];
+        return generate(32);
+    }
+    public static String generate(int length) {
+        byte[] bytes = new byte[length];
         RANDOM.nextBytes(bytes);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }

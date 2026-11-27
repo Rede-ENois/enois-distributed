@@ -1,0 +1,176 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import box.Environment
+import internal.data_access.DataCodec
+import internal.data_access.EnoisLoginDecision
+import internal.data_access.EnoisSessionCodec
+import internal.data_access.EnoisSmtp
+import internal.security.EnoisPassword
+import internal.security.FailureWindows
+import internal.security.Tokens
+import internal.state.EnoisSessionIssue
+import internal.state.EnoisSessionStore
+import java.lang.System
+
+class EnoisLogin {
+    private EnoisPassword passwords
+    private FailureWindows failures
+    private EnoisSmtp mail
+    private Long accessTtl
+    private Long refreshTtl
+    private Long windowStart
+    private Int requests
+    private Int failureLimit
+
+    public constructor(Bool enabled, Long accessTtl, Long refreshTtl) {
+        this.passwords = new EnoisPassword()
+        this.failures = new FailureWindows()
+        var host = ""
+        var username = ""
+        var passwordFile = ""
+        var port = 587
+        var failureLimit = 5
+        if (enabled) {
+            host = Environment.text("DATA_ENOIS_SMTP_HOST", "")
+            port = Environment.number("DATA_ENOIS_SMTP_PORT", 587, 1, 65535)
+            username = Environment.text("DATA_ENOIS_SMTP_USERNAME", "")
+            passwordFile = Environment.text("DATA_ENOIS_SMTP_PASSWORD_FILE", "")
+            failureLimit = Environment.number("DATA_ENOIS_LOGIN_MAX_FAILURES", 5, 1, 100)
+        }
+        this.mail = new EnoisSmtp(host, port, username, passwordFile)
+        this.accessTtl = accessTtl
+        this.refreshTtl = refreshTtl
+        this.windowStart = System.nanoTime()
+        this.requests = 0
+        this.failureLimit = failureLimit
+    }
+
+    private EnoisLoginDecision reply(Byte[] frame) { return EnoisLoginDecision(frame, "", "", "") }
+
+    private EnoisLoginDecision error(Int status, String code, String message) {
+        return this.reply(EnoisSessionCodec.error(status, code, message))
+    }
+
+    private EnoisLoginDecision changedAccount() {
+        return this.error(409, "LOGIN_ACCOUNT_CHANGED", "A conta foi atualizada. Tente entrar novamente.")
+    }
+
+    public EnoisLoginDecision begin(EnoisSessionStore sessions, HttpRequest request) {
+        if (request.getMethod() != "POST") { return this.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.") }
+        if (request.getBody().size() > 16384) {
+            return this.error(413, "PAYLOAD_TOO_LARGE", "Requisicao de sessao excede o limite.")
+        }
+        var input = EnoisSessionCodec.loginInput(request)
+        if (!input.valid()) { return this.error(400, "BAD_REQUEST", "Corpo de sessao invalido.") }
+        var clock = System.nanoTime()
+        if (clock - this.windowStart >= 60000000000L) {
+            this.windowStart = clock
+            this.requests = 0
+        }
+        if (this.requests >= 300) { return this.reply(EnoisSessionCodec.rateLimited()) }
+        this.requests = this.requests + 1
+
+        var ip = EnoisSessionCodec.ingressAddress(request)
+        if (ip == "") { return this.error(503, "INGRESS_CONTEXT_REQUIRED", "Origem de rede indisponivel.") }
+        var identity = sessions.secondFactor()
+        if (identity.blockedIp(ip)) {
+            return this.error(403, "IP_BLOCKED", "Este endereco de rede esta bloqueado pela moderacao. Fale com o suporte se for um erro.")
+        }
+        var email = input.email()
+        var password = input.password()
+        if (email.isEmpty() || password.isEmpty()) { return this.error(400, "INVALID_LOGIN", "Email e senha sao obrigatorios.") }
+        var accountKey = DataCodec.hash(email)
+        var networkKey = DataCodec.hash(accountKey + "\n" + ip)
+        var failureClock = clock / 1000000L
+        var now = System.currentTimeMillis()
+        var networkFailures = this.failures.count(networkKey, failureClock)
+        if (networkFailures > 0 && this.failures.count(accountKey, failureClock) >= this.failureLimit * 4) {
+            return this.reply(EnoisSessionCodec.loginThrottled(0))
+        }
+        if (networkFailures >= this.failureLimit) {
+            var delay = 1
+            if (networkFailures > 5) { delay = 2 }
+            return this.reply(EnoisSessionCodec.loginThrottled(delay))
+        }
+        var storage = sessions.login()
+        var credential = storage.credential(email, now)
+        if (!this.passwords.matches(password, credential.hash())) {
+            this.failures.record(networkKey, failureClock)
+            this.failures.record(accountKey, failureClock)
+            return this.error(401, "INVALID_CREDENTIALS", "Email ou senha invalidos.")
+        }
+        if (credential.pending()) { return this.error(403, "EMAIL_NOT_VERIFIED", "Confirme o e-mail que enviamos para ativar a conta.") }
+        now = System.currentTimeMillis()
+        if (credential.resetNeeded()) {
+            var token = "reset_" + Tokens.generate(48)
+            if (!storage.reset(email, credential, DataCodec.hash(token), now, now + 86400000L)) { return this.changedAccount() }
+            this.clearFailures(accountKey, networkKey)
+            return this.reply(EnoisSessionCodec.passwordResetResponse(token))
+        }
+        var profile = identity.profile(credential.userId())
+        if (!profile.found()) { return this.error(404, "USER_NOT_FOUND", "Usuario nao encontrado.") }
+        var twoFactor = profile.totp() || profile.emailOtp() || profile.federatedSecondFactor()
+        if (!profile.emailVerified() && !twoFactor) {
+            return this.error(403, "EMAIL_NOT_VERIFIED", "Confirme seu e-mail ou ative a verificacao em duas etapas para entrar. Enviamos o link de confirmacao para " + email + ".")
+        }
+        if (profile.totp() || profile.emailOtp()) {
+            var id = "2fa_" + Tokens.generate()
+            var method = "TOTP"
+            var code = ""
+            var hash = ""
+            if (!profile.totp()) {
+                method = "EMAIL"
+                code = EnoisSmtp.generateCode()
+                hash = DataCodec.hash(code)
+            }
+            var expiry = now + 600000L
+            if (!storage.createChallenge(email, credential, profile, id, method, hash, now, expiry)) { return this.changedAccount() }
+            var response = EnoisSessionCodec.challengeResponse(id, method, expiry)
+            if (method == "EMAIL") { return EnoisLoginDecision(response, id, profile.email(), code) }
+            this.clearFailures(accountKey, networkKey)
+            return this.reply(response)
+        }
+        var sanction = profile.sanction()
+        if (sanction == "BAN" || sanction == "PERMABAN") {
+            return this.error(403, "ACCOUNT_BANNED", "Esta conta foi banida. Fale com o suporte se precisar.")
+        }
+        var restricted = sanction == "SUSPENDED"
+        var access = Tokens.generate()
+        var refresh = ""
+        var refreshHash = ""
+        if (!restricted) {
+            refresh = Tokens.generate()
+            refreshHash = DataCodec.hash(refresh)
+        }
+        var expiry = now + this.accessTtl
+        var refreshExpiry = now + this.refreshTtl
+        var device = EnoisSessionCodec.deviceFingerprint(request)
+        var issue = new EnoisSessionIssue(DataCodec.hash(access), refreshHash, now, expiry, refreshExpiry, ip, device, restricted)
+        if (!storage.startSession(email, credential, profile, issue)) { return this.changedAccount() }
+        this.clearFailures(accountKey, networkKey)
+        return this.reply(EnoisSessionCodec.sessionResponse(profile, twoFactor, access, refresh, now, expiry, refreshExpiry))
+    }
+
+    public Bool deliver(EnoisLoginDecision result) { return this.sendCode(result.recipient, result.code) }
+
+    public Bool sendCode(String recipient, String code) { return this.mail.sendSecondFactor(recipient, code) }
+
+    public EnoisSmtp smtp() { return this.mail }
+
+    public Byte[] finish(EnoisSessionStore sessions, HttpRequest request, EnoisLoginDecision result, Bool delivered) {
+        if (!delivered) {
+            sessions.login().discardChallenge(result.challenge)
+            return EnoisSessionCodec.error(503, "EMAIL_SEND_FAILED", "Nao foi possivel enviar o codigo por e-mail agora. Use um codigo de recuperacao ou tente de novo em alguns minutos.")
+        }
+        var email = EnoisSessionCodec.loginInput(request).email()
+        var accountKey = DataCodec.hash(email)
+        this.clearFailures(accountKey, DataCodec.hash(accountKey + "\n" + EnoisSessionCodec.ingressAddress(request)))
+        return result.response
+    }
+
+    private void clearFailures(String account, String network) {
+        this.failures.clear(account)
+        this.failures.clear(network)
+    }
+}

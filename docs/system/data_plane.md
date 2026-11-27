@@ -212,8 +212,8 @@ Networked access in MariaDB mode requires native HTTPS. Configure
 `DATA_TLS_KEYSTORE_PASSWORD_FILE` with its private password file. Clients trust
 the service certificate or CA and continue to present their scoped grants.
 
-With `DATA_APP_ID=enois-backend`, native Data Access accepts version 1 session
-lookup, refresh, logout and second-factor verification with a current trusted
+With `DATA_APP_ID=enois-backend`, native Data Access accepts version 1 password
+login, session lookup, refresh, logout and second-factor verification with a current trusted
 replica grant. `POST /internal/data/v1/browser/refresh` revokes the old pair
 and inserts the new pair in one transaction. The database receives token
 hashes, and the browser receives tokens in Secure, HttpOnly cookies. The
@@ -228,13 +228,32 @@ session issuance together. The native data service reads the existing TOTP
 encryption key from `DATA_ENOIS_ENCRYPTION_KEY_FILE` (mode `0600`, 32 bytes
 encoded in base64). Reuse the key that encrypted the current account secrets.
 
+Password login checks the existing PBKDF2 records, pending signup state, IP
+blocks, sanctions and reset flags. It can create a session, issue a password
+reset token or create an email or TOTP challenge. Email delivery uses STARTTLS
+with certificate and hostname verification. Set `DATA_ENOIS_SMTP_HOST`,
+`DATA_ENOIS_SMTP_PORT` (default `587`), `DATA_ENOIS_SMTP_USERNAME` and
+`DATA_ENOIS_SMTP_PASSWORD_FILE` (mode `0600`). The listener releases the shared
+data lock during SMTP delivery and discards the new challenge on send failure.
+
+`POST /internal/data/v1/browser/email/verify` consumes a legacy link or a
+pending signup proof. It commits account activation or verification together
+with session or second-factor issuance. Resend uses
+`POST /internal/data/v1/browser/email/resend` and caps new links per mailbox
+and ingress IP. Set `DATA_ENOIS_FRONTEND_ORIGIN` to the frontend's HTTPS origin
+without an API path. The relay sends links to `/auth/verify` on that origin.
+
 The database account needs reads on `auth_sessions`, `users`,
 `user_credentials`, `user_sanctions`, `idempotency_keys`, `blocked_ips`,
-`two_factor_challenges`, `user_two_factor_secrets`, `two_factor_backup_codes`
-and `known_devices`. It needs inserts and updates on `auth_sessions`,
-updates on the three second-factor tables, and inserts on `idempotency_keys`,
-`known_devices` and `notifications`. The browser readiness route stays
-unavailable while the remaining J6 operations are being ported.
+`two_factor_challenges`, `user_two_factor_secrets`, `two_factor_backup_codes`,
+`known_devices`, `pending_signups` and `email_verification_tokens`. It needs inserts and updates on
+`auth_sessions`, updates on the three second-factor tables, inserts and deletes
+on `two_factor_challenges` and `password_reset_tokens`, and inserts on
+`idempotency_keys`, `known_devices` and `notifications`. Email verification and
+resend also require inserts and updates on `users` and `email_verification_tokens`,
+inserts on `user_credentials`, and updates and deletes on `pending_signups`.
+Browser readiness stays gated on native signup, post operations and a full J6
+acceptance pass.
 [J7 delivery plan](../backend-migration/04-delivery-plan.md#j7-data-ownership-and-cutover)
 
 ## Refinements to the original image

@@ -87,18 +87,20 @@ visibility and enrichment. Post publication resolves the user, checks panic
 mode, and commits the post, replay record and outbox together. Session routes
 resolve and rotate the existing tokens and preserve the repeated `Set-Cookie`
 headers. The native adapter's generic `/v1/apps/` operations exercise storage and
-task recovery. Native session lookup, refresh rotation, logout and verification
-of existing second-factor challenges use the current MariaDB identity and
-idempotency tables. Browser readiness remains gated on native login and
-challenge issuance, registration and post parity.
+task recovery. Native password login, session lookup, refresh rotation, logout,
+second-factor issuance and verification, and email confirmation and resend use
+the current MariaDB identity and idempotency tables. Browser readiness remains
+gated on native registration and its signup challenge, post parity and the full
+J6 browser acceptance pass.
 [Native verification](05-validation-and-transition.md#native-data-access-rehearsal) ·
 [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
 [Replica compatibility contract](03-integration-contracts.md#java-integration-slice)
 
 The first J6 browser test used existing accounts. The development compatibility
 update extends it with signup, challenge issuance, and email confirmation and
-resend. Native `enois-data` needs those same operations before a cutover with
-signup enabled.
+resend. Native `enois-data` can consume and reissue links created by the Java
+data service. It still needs to accept new registrations and their challenges
+before a cutover with signup enabled.
 
 The platform can delegate bounded PNG thumbnails to trusted media processors.
 The application media cutover also requires its user-owned upload and

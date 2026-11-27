@@ -19,6 +19,8 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     private static final String OWNS_LOCK = "IS_USED_LOCK(" + LOCK_NAME + ") = CONNECTION_ID()";
     private final Connection connection;
     private final EnoisSecondFactorStore factors;
+    private final EnoisLoginStore login;
+    private final EnoisEmailVerificationStore emailVerification;
     private final String app;
     private boolean closed;
 
@@ -42,6 +44,8 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
             throw new IllegalStateException("DATA_STATE: cannot connect to the MariaDB store");
         }
         this.factors = new EnoisSecondFactorStore(connection);
+        this.login = new EnoisLoginStore(connection, factors);
+        this.emailVerification = new EnoisEmailVerificationStore(connection, factors, login);
         boolean ready = false;
         try (var statement = connection.prepareStatement("SELECT GET_LOCK(" + LOCK_NAME + ", 0)")) {
             statement.setString(1, app);
@@ -259,6 +263,18 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     public synchronized EnoisSecondFactorStore secondFactor() {
         requireOpen();
         return factors;
+    }
+
+    @Override
+    public synchronized EnoisLoginStore login() {
+        requireOpen();
+        return login;
+    }
+
+    @Override
+    public synchronized EnoisEmailVerificationStore emailVerification() {
+        requireOpen();
+        return emailVerification;
     }
 
     @Override

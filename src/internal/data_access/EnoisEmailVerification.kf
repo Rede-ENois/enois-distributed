@@ -1,0 +1,177 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import box.Environment
+import internal.data_access.DataCodec
+import internal.data_access.EnoisLogin
+import internal.data_access.EnoisSessionCodec
+import internal.data_access.EnoisSmtp
+import internal.security.Tokens
+import internal.security.FailureWindows
+import internal.state.EnoisSessionIssue
+import internal.state.EnoisSessionRow
+import internal.state.EnoisSessionStore
+import internal.state.StateStore
+import java.lang.System
+import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import runtime.protocol.AccessLease
+
+class EnoisEmailVerification {
+    private EnoisLogin login
+    private Long accessTtl
+    private Long refreshTtl
+    private Long windowStart
+    private Int requests
+    private Set<String> sending
+    private FailureWindows sends
+    private String frontendOrigin
+
+    public constructor(Bool enabled, EnoisLogin login, Long accessTtl, Long refreshTtl) {
+        this.login = login
+        this.accessTtl = accessTtl
+        this.refreshTtl = refreshTtl
+        this.windowStart = System.nanoTime()
+        this.requests = 0
+        this.sending = setOf<String>()
+        this.sends = new FailureWindows(900000L)
+        var origin = ""
+        if (enabled) { origin = Environment.text("DATA_ENOIS_FRONTEND_ORIGIN", "") }
+        this.frontendOrigin = EnoisSmtp.frontendOrigin(origin)
+    }
+
+    public Byte[] verify(StateStore state, EnoisSessionStore sessions, HttpRequest request, AccessLease actor, ReentrantLock lock) {
+        if (request.getMethod() != "POST") { return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.") }
+        if (request.getBody().size() > 16384) {
+            return EnoisSessionCodec.error(413, "PAYLOAD_TOO_LARGE", "Requisicao de sessao excede o limite.")
+        }
+        var token = EnoisSessionCodec.verificationToken(request)
+        if (token == null) { return EnoisSessionCodec.error(400, "BAD_REQUEST", "Corpo de sessao invalido.") }
+        if (token.isEmpty()) { return EnoisSessionCodec.error(400, "INVALID_TOKEN", "Token de confirmacao obrigatorio.") }
+        var clock = System.nanoTime()
+        if (clock - this.windowStart >= 60000000000L) {
+            this.windowStart = clock
+            this.requests = 0
+        }
+        if (this.requests >= 300) { return EnoisSessionCodec.rateLimited() }
+        this.requests = this.requests + 1
+        var hash = DataCodec.hash(token)
+        var storage = sessions.emailVerification()
+        var proof = storage.proof(hash)
+        if (!proof.found()) { return EnoisSessionCodec.error(404, "INVALID_TOKEN", "Link de confirmacao invalido.") }
+        if (proof.used()) { return EnoisSessionCodec.error(409, "TOKEN_ALREADY_USED", "Este link de confirmacao ja foi usado.") }
+        if (proof.expiresAt() <= System.currentTimeMillis()) {
+            return EnoisSessionCodec.error(410, "TOKEN_EXPIRED", "Link de confirmacao expirado. Peca um novo.")
+        }
+
+        var userId = proof.id()
+        var username = ""
+        var profile = EnoisSessionRow.missing()
+        if (proof.pending()) {
+            if (storage.registered(proof.email())) {
+                return EnoisSessionCodec.error(409, "EMAIL_ALREADY_REGISTERED", "Email ja cadastrado.")
+            }
+            userId = "user_" + UUID.randomUUID().toString().replace("-", "")
+            username = storage.availableUsername(proof.name())
+        } else {
+            profile = sessions.secondFactor().profile(userId)
+            if (!profile.found()) { return EnoisSessionCodec.error(404, "USER_NOT_FOUND", "Usuario nao encontrado.") }
+        }
+
+        var method = ""
+        var challenge = ""
+        var codeHash = ""
+        var restricted = profile.sanction() == "SUSPENDED"
+        if (profile.totp() || profile.emailOtp()) {
+            method = "TOTP"
+            challenge = "2fa_" + Tokens.generate()
+            if (!profile.totp()) {
+                method = "EMAIL"
+                var code = EnoisSmtp.generateCode()
+                if (!this.sendCode(hash, profile.email(), code, lock)) {
+                    return EnoisSessionCodec.error(503, "EMAIL_SEND_FAILED", "Nao foi possivel enviar o codigo por e-mail agora.")
+                }
+                if (actor.getExpiresUnixMs() <= System.currentTimeMillis()) { throw "DATA_AUTH: expired data grant" }
+                var fence = DataCodec.fence(DataCodec.state(state.read().value()), actor.getNodeId())
+                if (DataCodec.compare(actor, fence) != 0 || actor.getSessionId() != fence.getSessionId()) {
+                    throw "DATA_CONFLICT: workload generation replaced"
+                }
+                codeHash = DataCodec.hash(code)
+            }
+        } else if (profile.sanction() == "BAN" || profile.sanction() == "PERMABAN") {
+            return EnoisSessionCodec.error(403, "ACCOUNT_BANNED", "Esta conta foi banida. Fale com o suporte se precisar.")
+        }
+
+        var now = System.currentTimeMillis()
+        var expiry = now + this.accessTtl
+        var refreshExpiry = now + this.refreshTtl
+        var challengeExpiry = now + 600000L
+        var access = ""
+        var refresh = ""
+        var accessHash = ""
+        var refreshHash = ""
+        if (challenge.isEmpty()) {
+            access = Tokens.generate()
+            accessHash = DataCodec.hash(access)
+            if (!restricted) {
+                refresh = Tokens.generate()
+                refreshHash = DataCodec.hash(refresh)
+            }
+        }
+        var issue = new EnoisSessionIssue(accessHash, refreshHash, now, expiry, refreshExpiry, null, "", restricted)
+        var confirmed = storage.complete(hash, proof, profile, userId, username, issue, challenge, method, codeHash, challengeExpiry)
+        if (!confirmed.found()) {
+            return EnoisSessionCodec.error(409, "EMAIL_CONFIRMATION_CHANGED", "A confirmacao foi atualizada. Tente novamente.")
+        }
+        if (!challenge.isEmpty()) { return EnoisSessionCodec.verificationChallenge(challenge, method, now, challengeExpiry) }
+        return EnoisSessionCodec.sessionResponse(confirmed, confirmed.federatedSecondFactor(), access, refresh, now, expiry, refreshExpiry)
+    }
+
+    private Bool sendCode(String hash, String address, String code, ReentrantLock lock) {
+        if (this.sending.contains(hash)) { return false }
+        this.sending.add(hash)
+        lock.unlock()
+        try { return this.login.sendCode(address, code) } finally {
+            lock.lock()
+            this.sending.remove(hash)
+        }
+    }
+
+    public Byte[] resend(EnoisSessionStore sessions, HttpRequest request, ReentrantLock lock) {
+        if (request.getMethod() != "POST") { return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.") }
+        if (request.getBody().size() > 16384) {
+            return EnoisSessionCodec.error(413, "PAYLOAD_TOO_LARGE", "Requisicao de sessao excede o limite.")
+        }
+        var email = EnoisSessionCodec.verificationEmail(request)
+        if (email == null) { return EnoisSessionCodec.error(400, "BAD_REQUEST", "Corpo de sessao invalido.") }
+        if (!email.contains("@") || email.length > 255) {
+            return EnoisSessionCodec.error(400, "INVALID_EMAIL", "Email invalido.")
+        }
+        var ip = EnoisSessionCodec.ingressAddress(request)
+        if (ip == "") { return EnoisSessionCodec.error(503, "INGRESS_CONTEXT_REQUIRED", "Origem de rede indisponivel.") }
+        var mail = this.login.smtp()
+        if (this.frontendOrigin.isEmpty() || !mail.configured()) {
+            return EnoisSessionCodec.error(503, "EMAIL_SEND_FAILED", "Envio de e-mail indisponivel.")
+        }
+        var clock = System.nanoTime() / 1000000L
+        if (this.sends.count("all", clock) >= 200 || this.sends.count(ip, clock) >= 5) {
+            return EnoisSessionCodec.verificationRateLimited()
+        }
+        this.sends.record("all", clock)
+        this.sends.record(ip, clock)
+        var now = System.currentTimeMillis()
+        var since = now - 3600000L
+        var store = sessions.emailVerification()
+        var recipient = store.resendRecipient(email, since)
+        if (recipient.id().isEmpty()) { return EnoisSessionCodec.verificationSent() }
+        if (recipient.sent() >= 3) {
+            return EnoisSessionCodec.error(429, "TOO_MANY_REQUESTS", "Limite de reenvios atingido. Tente novamente mais tarde.")
+        }
+        var token = "verify_" + Tokens.generate(48)
+        if (store.replaceToken(email, recipient, DataCodec.hash(token), now, since, now + 86400000L)) {
+            lock.unlock()
+            try { mail.sendVerification(email, this.frontendOrigin, token) } finally { lock.lock() }
+        }
+        return EnoisSessionCodec.verificationSent()
+    }
+}

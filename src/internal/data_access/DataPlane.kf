@@ -5,6 +5,8 @@ import internal.data_access.DataEditor
 import internal.data_access.DataDecision
 import internal.data_access.EnoisSessionCodec
 import internal.data_access.EnoisSecondFactor
+import internal.data_access.EnoisLogin
+import internal.data_access.EnoisEmailVerification
 import internal.data_access.JobEngine
 import internal.application.LeaseSigner
 import internal.security.Tokens
@@ -30,6 +32,8 @@ class DataPlane implements DataHttpHandler {
     private Long refreshWindowStart
     private Int refreshRequests
     private EnoisSecondFactor secondFactor
+    private EnoisLogin login
+    private EnoisEmailVerification emailVerification
     public constructor(StateStore store, String keyFile, String operator, String app, Long leaseMs, Int maxJobs) {
         if (!DataCodec.key(app) || operator.length < 32 || operator.length > 1024 || leaseMs < 500L || leaseMs > 30000L || maxJobs < 1 || maxJobs > 128) { throw "DATA_INPUT: invalid data service settings" }
         this.store = store
@@ -47,6 +51,9 @@ class DataPlane implements DataHttpHandler {
             factorKey = Environment.text("DATA_ENOIS_ENCRYPTION_KEY_FILE", "")
         }
         this.secondFactor = EnoisSecondFactor(factorKey, this.accessTtlMillis, this.refreshTtlMillis)
+        var enoisAccount = app == "enois-backend" && EnoisSessionStore.supports(store)
+        this.login = EnoisLogin(enoisAccount, this.accessTtlMillis, this.refreshTtlMillis)
+        this.emailVerification = EnoisEmailVerification(enoisAccount, this.login, this.accessTtlMillis, this.refreshTtlMillis)
         DataCodec.state(this.store.read().value())
     }
     public Byte[] handle(Byte[] bytes) {
@@ -60,7 +67,9 @@ class DataPlane implements DataHttpHandler {
             var prefix = "/v1/apps/" + this.app
             accountRequest = this.app == "enois-backend" && EnoisSessionStore.supports(this.store)
                 && (path == "/internal/data/v1/session" || path == "/internal/data/v1/browser/logout"
-                    || path == "/internal/data/v1/browser/refresh" || path == "/internal/data/v1/browser/verify")
+                    || path == "/internal/data/v1/browser/refresh" || path == "/internal/data/v1/browser/verify"
+                    || path == "/internal/data/v1/browser/login" || path == "/internal/data/v1/browser/email/verify"
+                    || path == "/internal/data/v1/browser/email/resend")
             if (!accountRequest && !path.startsWith(prefix + "/")) { return DataCodec.text(404, "unknown application") }
             var authorization = DataCodec.header(request, "Authorization")
             if (!authorization.startsWith("Bearer ")) { throw "DATA_AUTH: workload or operator credential required" }
@@ -100,6 +109,13 @@ class DataPlane implements DataHttpHandler {
                     if (path == "/internal/data/v1/session") { return this.enoisSessionLookup(sessions, request) }
                     if (path == "/internal/data/v1/browser/refresh") { return this.enoisRefresh(sessions, request) }
                     if (path == "/internal/data/v1/browser/verify") { return this.secondFactor.verify(sessions.secondFactor(), request) }
+                    if (path == "/internal/data/v1/browser/login") { return this.enoisLogin(sessions, request) }
+                    if (path == "/internal/data/v1/browser/email/verify") {
+                        return this.emailVerification.verify(this.store, sessions, request, actor, this.lock)
+                    }
+                    if (path == "/internal/data/v1/browser/email/resend") {
+                        return this.emailVerification.resend(sessions, request, this.lock)
+                    }
                     return this.enoisLogout(sessions, request)
                 }
                 var result = this.records(route, request, actor, state, edit, write)
@@ -141,6 +157,16 @@ class DataPlane implements DataHttpHandler {
             if (error.startsWith("DATA_INPUT:")) { return DataCodec.text(400, error) }
             return DataCodec.text(503, "data operation unavailable")
         } finally { this.lock.unlock() }
+    }
+
+    private Byte[] enoisLogin(EnoisSessionStore sessions, HttpRequest request) {
+        var result = this.login.begin(sessions, request)
+        if (result.challenge == "") { return result.response }
+        // The challenge is durable before delivery. External I/O must leave the shared Data Access lock free.
+        var delivered = false
+        this.lock.unlock()
+        try { delivered = this.login.deliver(result) } finally { this.lock.lock() }
+        return this.login.finish(sessions, request, result, delivered)
     }
     private Byte[] enoisSessionLookup(EnoisSessionStore sessions, HttpRequest request) {
         if (request.getMethod() != "GET") {

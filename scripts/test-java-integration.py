@@ -4,7 +4,6 @@ import argparse
 import base64
 from contextlib import ExitStack, closing
 import hashlib
-import hmac
 from email import message_from_bytes, policy
 from http.client import HTTPConnection
 from http.cookiejar import CookieJar
@@ -12,12 +11,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import os
-from queue import Queue
 import re
 import secrets
 import socket
 import ssl
-from socketserver import BaseRequestHandler, ThreadingTCPServer
 import subprocess
 import tempfile
 import threading
@@ -25,6 +22,8 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, HTTPCookieProcessor, Request, build_opener
+
+from smtp_fixture import start_smtp_fixture
 
 
 def execute(args, **kwargs):
@@ -87,55 +86,6 @@ class GatewayProxy(BaseHTTPRequestHandler):
         pass
 
 
-class SignupMailRelay(BaseRequestHandler):
-    def handle(self):
-        connection = self.request
-        connection.settimeout(5)
-        stream = connection.makefile("rb")
-        secure = authenticated = False
-        try:
-            connection.sendall(b"220 fixture ESMTP\r\n")
-            while line := stream.readline(65536):
-                command, _, arguments = line.strip().partition(b" ")
-                verb = command.upper()
-                if verb == b"EHLO":
-                    capability = b"AUTH PLAIN" if secure else b"STARTTLS"
-                    connection.sendall(b"250-fixture\r\n250 " + capability + b"\r\n")
-                elif verb == b"STARTTLS" and not secure:
-                    connection.sendall(b"220 Ready\r\n")
-                    stream.close()
-                    connection = self.server.tls.wrap_socket(connection, server_side=True)
-                    stream = connection.makefile("rb")
-                    secure = True
-                elif verb == b"AUTH" and secure:
-                    mechanism, _, value = arguments.partition(b" ")
-                    if mechanism.upper() == b"PLAIN" and not value:
-                        connection.sendall(b"334 \r\n")
-                        value = stream.readline(65536).strip()
-                    authenticated = mechanism.upper() == b"PLAIN" and any(
-                        hmac.compare_digest(value, credential) for credential in self.server.auth)
-                    connection.sendall(b"235 Authenticated\r\n" if authenticated else b"535 Invalid credentials\r\n")
-                elif verb == b"QUIT":
-                    connection.sendall(b"221 Goodbye\r\n")
-                    return
-                elif not authenticated:
-                    connection.sendall(b"530 Authentication required\r\n")
-                elif verb == b"DATA":
-                    connection.sendall(b"354 End with dot\r\n")
-                    lines = []
-                    while chunk := stream.readline(65536):
-                        if chunk == b".\r\n":
-                            self.server.messages.put(b"".join(lines))
-                            connection.sendall(b"250 Accepted\r\n")
-                            break
-                        lines.append(chunk[1:] if chunk.startswith(b"..") else chunk)
-                else:
-                    connection.sendall(b"250 OK\r\n")
-        finally:
-            stream.close()
-            connection.close()
-
-
 def signup_mail_token(relay, expected_origin):
     message = message_from_bytes(relay.messages.get(timeout=5), policy=policy.default)
     html = message.get_body(preferencelist=("html",)).get_content()
@@ -191,15 +141,8 @@ def main():
                                   "CP_ADMIN_TOKEN": admin, "CP_TIMEOUT_MS": "8000"}).stdout
 
     db_url = f"jdbc:h2:file:{root / 'j6'};MODE=MySQL;DB_CLOSE_DELAY=-1"
-    mail = ThreadingTCPServer(("127.0.0.1", 0), SignupMailRelay)
-    mail.daemon_threads = True
-    mail.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    mail.tls.load_cert_chain(cert, tls_key)
-    mail.messages = Queue()
     mail_user, mail_password = "fixture-sender@example.invalid", secrets.token_urlsafe(24)
-    mail.auth = tuple(base64.b64encode(f"{identity}\0{mail_user}\0{mail_password}".encode())
-                      for identity in ("", mail_user))
-    threading.Thread(target=mail.serve_forever, daemon=True).start()
+    mail = start_smtp_fixture(cert, tls_key, mail_user, mail_password)
     data_command = [args.java, *java_trust, f"-Dloader.path={args.h2_jar}", "-cp", args.data_jar,
                     "org.springframework.boot.loader.launch.PropertiesLauncher", "--spring.profiles.active=dev",
                     "--server.address=127.0.0.1", f"--server.port={data}", f"--spring.datasource.url={db_url}",
@@ -292,8 +235,18 @@ def main():
             except HTTPError as error:
                 reply = error
             with closing(reply):
-                assert reply.status == expected, (method, path, reply.status, expected)
-                return reply.headers, reply.read()
+                payload = reply.read()
+                if reply.status != expected:
+                    code = ""
+                    if reply.headers.get_content_type() == "application/json":
+                        try:
+                            error_body = json.loads(payload)
+                        except (ValueError, UnicodeError):
+                            error_body = None
+                        if isinstance(error_body, dict):
+                            code = error_body.get("code", "")
+                    raise AssertionError((method, path, reply.status, expected, code, reply.headers.get("X-Enois-Worker")))
+                return reply.headers, payload
 
         seen = set()
 

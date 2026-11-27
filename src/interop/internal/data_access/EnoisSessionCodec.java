@@ -62,12 +62,85 @@ public final class EnoisSessionCodec {
         }
     }
 
+    public static String verificationToken(HttpRequest request) {
+        return verificationField(request, "token");
+    }
+
+    public static String verificationEmail(HttpRequest request) {
+        String email = verificationField(request, "email");
+        return email == null ? null : email.toLowerCase(Locale.ROOT);
+    }
+
+    private static String verificationField(HttpRequest request, String field) {
+        if (!request.getBody().isValidUtf8()) return null;
+        try {
+            var body = REQUEST_JSON.fromJson(request.getBody().toStringUtf8(), JsonObject.class);
+            return body == null ? null : optionalText(body, field);
+        } catch (JsonSyntaxException | IllegalArgumentException failure) {
+            return null;
+        }
+    }
+
+    public static byte[] verificationSent() {
+        return response(202, new VerificationStatus(null, "VERIFICATION_SENT"));
+    }
+
+    public static byte[] verificationRateLimited() {
+        var message = "Muitas tentativas em sequencia. Espere e tente de novo.";
+        return json(429, JSON.toJson(new ErrorView("RATE_LIMITED", message, Instant.now().toString())))
+                .addHeaders(header("Retry-After", "300")).build().toByteArray();
+    }
+
     private static String optionalText(JsonObject body, String name) {
+        String text = rawText(body, name);
+        return text.isBlank() ? "" : text.trim();
+    }
+
+    private static String rawText(JsonObject body, String name) {
         var field = body.get(name);
         if (field == null || field.isJsonNull()) return "";
         if (!field.isJsonPrimitive()) throw new IllegalArgumentException();
-        String text = field.getAsString();
-        return text.isBlank() ? "" : text.trim();
+        return field.getAsString();
+    }
+
+    public static EnoisLoginInput loginInput(HttpRequest request) {
+        if (!request.getBody().isValidUtf8()) return new EnoisLoginInput(false, "", "");
+        try {
+            var body = REQUEST_JSON.fromJson(request.getBody().toStringUtf8(), JsonObject.class);
+            if (body == null) return new EnoisLoginInput(false, "", "");
+            String email = optionalText(body, "email").toLowerCase(Locale.ROOT);
+            String password = rawText(body, "password");
+            return new EnoisLoginInput(true, email, password.isBlank() ? "" : password);
+        } catch (JsonSyntaxException | IllegalArgumentException failure) {
+            return new EnoisLoginInput(false, "", "");
+        }
+    }
+
+    public static byte[] challengeResponse(String id, String method, long expiry) {
+        return response(202, Map.of("twoFactorRequired", true, "challengeId", id,
+                "method", method, "expiresAt", Instant.ofEpochMilli(expiry).toString()));
+    }
+
+    public static byte[] verificationChallenge(String id, String method, long now, long expiry) {
+        var challenge = new VerificationChallenge(id, method, Instant.ofEpochMilli(expiry).toString());
+        return json(200, JSON.toJson(new VerificationView(null, null, null, null, challenge)))
+                .addHeaders(header("Set-Cookie", clearCookie("enois_session", "Lax")))
+                .addHeaders(header("Set-Cookie", clearCookie("enois_refresh", "Strict")))
+                .addHeaders(header("Set-Cookie", issueCookie("enois_2fa_challenge", id, "Lax", now, expiry)))
+                .build().toByteArray();
+    }
+
+    public static byte[] passwordResetResponse(String token) {
+        return response(200, Map.of("passwordExpired", true, "resetToken", token));
+    }
+
+    public static byte[] loginThrottled(int seconds) {
+        if (seconds == 0) {
+            return error(429, "LOGIN_THROTTLED", "Muitas tentativas de entrar nesta conta. Aguarde um minuto e tente de novo.");
+        }
+        var message = "Aguarde " + seconds + (seconds == 1 ? " segundo" : " segundos") + " e tente de novo.";
+        return json(429, JSON.toJson(new ErrorView("LOGIN_THROTTLED", message, Instant.now().toString())))
+                .addHeaders(header("Retry-After", Integer.toString(seconds))).build().toByteArray();
     }
 
     public static String ingressAddress(HttpRequest request) {
@@ -186,6 +259,13 @@ public final class EnoisSessionCodec {
                             boolean hasPassword, boolean onboardingCompleted) {}
 
     private record SessionView(String expiresAt, String refreshExpiresAt, UserView user, String accessScope) {}
+
+    private record VerificationChallenge(String challengeId, String method, String expiresAt) {}
+
+    private record VerificationStatus(String id, String status) {}
+
+    private record VerificationView(String expiresAt, String refreshExpiresAt, UserView user, String accessScope,
+                                    VerificationChallenge twoFactor) {}
 
     private record ErrorView(String code, String message, String timestamp) {}
 }

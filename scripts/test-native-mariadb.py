@@ -4,12 +4,14 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from email import message_from_bytes, policy
 import hashlib
 import hmac
 from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import ssl
@@ -19,12 +21,17 @@ import time
 from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
+from smtp_fixture import smtp_fixture
+
 
 APP = "enois-backend"
 SESSION = "/internal/data/v1/session"
 LOGOUT = "/internal/data/v1/browser/logout"
 REFRESH = "/internal/data/v1/browser/refresh"
 SECOND_FACTOR = "/internal/data/v1/browser/verify"
+LOGIN = "/internal/data/v1/browser/login"
+EMAIL_VERIFY = "/internal/data/v1/browser/email/verify"
+EMAIL_RESEND = "/internal/data/v1/browser/email/resend"
 ENCRYPTED_TOTP_FIXTURE = "AAAAAAAAAAAAAAAAieIaeQouKThAF/aH67zXSTUlWY5w6GgilvvG2iRJf9/HSGavOOhqvTsjWJQYuAOC"
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -94,14 +101,33 @@ def grant(key, *, audience="data", app=APP, role=1, epoch=1, trusted=1, draining
     return ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=") for part in (payload, proof))
 
 
-def fixture_schema(token_hash, legacy_token):
+def fixture_schema(token_hash, legacy_token, password_hash):
     return f"""
     CREATE TABLE users (
-      id VARCHAR(255) PRIMARY KEY, username VARCHAR(80), name VARCHAR(160), headline VARCHAR(180), email VARCHAR(255),
+      id VARCHAR(255) PRIMARY KEY, username VARCHAR(80) NOT NULL UNIQUE, name VARCHAR(160) NOT NULL,
+      headline VARCHAR(180), email VARCHAR(255) NOT NULL UNIQUE, birth_date DATE,
+      open_to_work BOOLEAN NOT NULL, is_mentor BOOLEAN NOT NULL, created_at TIMESTAMP NOT NULL,
+      updated_at TIMESTAMP NOT NULL, terms_accepted_at TIMESTAMP NULL, is_admin BOOLEAN NOT NULL DEFAULT FALSE,
       email_verified_at TIMESTAMP NULL, totp_enabled_at TIMESTAMP NULL, email_otp_enabled_at TIMESTAMP NULL,
       federated_second_factor_at TIMESTAMP NULL, onboarding_completed_at TIMESTAMP NULL
     ) ENGINE=InnoDB;
-    CREATE TABLE user_credentials (user_id VARCHAR(255) PRIMARY KEY, password_usable BOOLEAN) ENGINE=InnoDB;
+    CREATE TABLE user_credentials (
+      user_id VARCHAR(255) PRIMARY KEY, email VARCHAR(255) UNIQUE, password_hash VARCHAR(500),
+      password_usable BOOLEAN, reset_needed BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB;
+    CREATE TABLE pending_signups (
+      id VARCHAR(64) PRIMARY KEY, email VARCHAR(255) NOT NULL UNIQUE, name VARCHAR(120) NOT NULL,
+      birth_date DATE NOT NULL, password_hash VARCHAR(255) NOT NULL, token_hash VARCHAR(64) NOT NULL UNIQUE,
+      expires_at TIMESTAMP NOT NULL, created_at TIMESTAMP NOT NULL,
+      resend_count INT NOT NULL DEFAULT 0, last_sent_at TIMESTAMP NULL
+    ) ENGINE=InnoDB;
+    CREATE TABLE email_verification_tokens (
+      token VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255) NOT NULL, expires_at TIMESTAMP NOT NULL,
+      used_at TIMESTAMP NULL, created_at TIMESTAMP NOT NULL
+    ) ENGINE=InnoDB;
+    CREATE TABLE password_reset_tokens (token VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255),
+      created_at TIMESTAMP NOT NULL, expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP NULL) ENGINE=InnoDB;
     CREATE TABLE user_sanctions (id VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255),
       type VARCHAR(20), status VARCHAR(20), created_at TIMESTAMP NOT NULL) ENGINE=InnoDB;
     CREATE TABLE auth_sessions (
@@ -114,7 +140,8 @@ def fixture_schema(token_hash, legacy_token):
     CREATE TABLE blocked_ips (ip VARCHAR(64) PRIMARY KEY) ENGINE=InnoDB;
     CREATE TABLE two_factor_challenges (
       id VARCHAR(255) PRIMARY KEY, user_id VARCHAR(255), method VARCHAR(16), code_hash VARCHAR(255),
-      attempts INT NOT NULL DEFAULT 0, expires_at TIMESTAMP NOT NULL, consumed_at TIMESTAMP NULL
+      attempts INT NOT NULL DEFAULT 0, expires_at TIMESTAMP NOT NULL, consumed_at TIMESTAMP NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     ) ENGINE=InnoDB;
     CREATE TABLE user_two_factor_secrets (
       user_id VARCHAR(255) PRIMARY KEY, totp_secret_encrypted VARCHAR(512), totp_last_step BIGINT
@@ -136,9 +163,12 @@ def fixture_schema(token_hash, legacy_token):
       status VARCHAR(32) NOT NULL, response_status INT, response_body TEXT, created_at TIMESTAMP NOT NULL,
       expires_at TIMESTAMP NOT NULL, completed_at TIMESTAMP NULL, UNIQUE KEY (user_id, method, route, idempotency_key)
     ) ENGINE=InnoDB;
-    INSERT INTO users VALUES ('fixture-user', 'fixture', 'Test "profile"', NULL, 'fixture@example.invalid',
-      NULL, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
-    INSERT INTO user_credentials VALUES ('fixture-user', FALSE);
+    INSERT INTO users (id, username, name, email, open_to_work, is_mentor, created_at, updated_at,
+        federated_second_factor_at, onboarding_completed_at)
+      VALUES ('fixture-user', 'fixture', 'Test "profile"', 'fixture@example.invalid', FALSE, FALSE,
+      CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+    INSERT INTO user_credentials (user_id, email, password_hash, password_usable)
+      VALUES ('fixture-user', 'fixture@example.invalid', '{password_hash}', FALSE);
     INSERT INTO auth_sessions (token, user_id, expires_at, revoked_at, sanctions_only, refresh_token) VALUES
       ('{token_hash}', 'fixture-user', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR), NULL, FALSE, NULL),
       ('{legacy_token}', 'fixture-user', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR), NULL, FALSE, NULL);
@@ -156,6 +186,10 @@ def verify(runtime, root):
     execute(["openssl", "pkcs12", "-export", "-in", cert, "-inkey", key, "-out", identity,
              "-passout", f"file:{tls_password}"])
     identity.chmod(0o600)
+    trust = root / "smtp-trust.jks"
+    execute([str(runtime / "runtime/bin/keytool"), "-importcert", "-noprompt", "-alias", "smtp-fixture",
+             "-file", str(cert), "-keystore", str(trust), "-storetype", "JKS", "-storepass:env", "SMTP_STORE_PASSWORD"],
+            env={**os.environ, "SMTP_STORE_PASSWORD": secrets.token_urlsafe(16)})
     opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))))
 
     db, api, second = free_ports(3)
@@ -170,6 +204,10 @@ def verify(runtime, root):
     key_file = private_file(root / "signing", signing_key)
     # AES-GCM vector under an all-zero test key, in the legacy IV + ciphertext + tag format.
     factor_key = private_file(root / "factor-key", base64.b64encode(bytes(32)).decode())
+    password = " " + secrets.token_urlsafe(24) + " é "
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 120_000, 32)
+    password_hash = "120000:" + base64.b64encode(salt).decode() + ":" + base64.b64encode(digest).decode()
     env = {**os.environ, "DATA_APP_ID": APP, "DATA_STORE": "mariadb", "DATA_HOST": "127.0.0.1",
            "DATA_PORT": str(api), "DATA_KEY_FILE": str(key_file), "DATA_ENOIS_ENCRYPTION_KEY_FILE": str(factor_key),
            "DATA_OPERATOR_TOKEN_FILE": str(private_file(root / "operator", operator)),
@@ -177,7 +215,8 @@ def verify(runtime, root):
            "DATA_MARIADB_DATABASE": "fixture", "DATA_MARIADB_USER": "fixture_native",
            "DATA_MARIADB_PASSWORD_FILE": str(private_file(root / "sql-password", sql_password)),
            "DATA_MARIADB_CA_FILE": str(cert), "DATA_TLS_KEYSTORE_FILE": str(identity),
-           "DATA_TLS_KEYSTORE_PASSWORD_FILE": str(tls_password)}
+           "DATA_TLS_KEYSTORE_PASSWORD_FILE": str(tls_password),
+           "JAVA_TOOL_OPTIONS": f"-Djavax.net.ssl.trustStore={trust} -Djavax.net.ssl.trustStoreType=JKS"}
     sql_log, native_log, restore_log = (root / name for name in ("sql.log", "native.log", "restore.log"))
     launch = [runtime / "bin/enois-data"]
 
@@ -196,7 +235,7 @@ def verify(runtime, root):
         with reply:
             acceptable = status if isinstance(status, tuple) else (status,)
             assert reply.code in acceptable, f"{path} returned {reply.code}, expected {status}"
-            if path in (SESSION, LOGOUT, REFRESH, SECOND_FACTOR):
+            if path in (SESSION, LOGOUT, REFRESH, SECOND_FACTOR, LOGIN, EMAIL_VERIFY, EMAIL_RESEND):
                 assert reply.headers.get("X-Enois-Data-Protocol") == "1", "missing protocol header"
                 assert reply.headers.get("Cache-Control") == "no-store", "missing no-store"
             if path == LOGOUT and status in (200, 400, 409):
@@ -204,7 +243,7 @@ def verify(runtime, root):
                 assert [cookie.split("=")[0] for cookie in cleared] == [
                     "enois_session", "enois_refresh", "enois_2fa_challenge"]
                 assert all("Max-Age=0" in cookie and "Secure" in cookie and "HttpOnly" in cookie for cookie in cleared)
-            if path in (REFRESH, SECOND_FACTOR) and cookies is not None:
+            if path in (REFRESH, SECOND_FACTOR, LOGIN, EMAIL_VERIFY) and cookies is not None:
                 cookies.extend(reply.headers.get_all("Set-Cookie") or [])
             return reply.read()
 
@@ -233,6 +272,11 @@ def verify(runtime, root):
                                   body=json.dumps({"challengeId": challenge, "code": code}).encode(),
                                   extra_headers=headers, cookies=cookies))
 
+    def login(email, supplied, status, credential, *, headers=factor_headers, cookies=None):
+        return json.loads(request(LOGIN, status, credential=credential, method="POST",
+                                  body=json.dumps({"email": email, "password": supplied}).encode(),
+                                  extra_headers=headers, cookies=cookies))
+
     def parsed_cookies(values):
         result = SimpleCookie()
         for value in values:
@@ -240,11 +284,16 @@ def verify(runtime, root):
         return result
 
     def factor_permissions(database):
-        return (f"GRANT UPDATE ON {database}.two_factor_challenges TO 'fixture_native'@'127.0.0.1';"
+        return (f"GRANT UPDATE, INSERT, DELETE ON {database}.two_factor_challenges TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT, DELETE ON {database}.password_reset_tokens TO 'fixture_native'@'127.0.0.1';"
                 f"GRANT UPDATE ON {database}.user_two_factor_secrets TO 'fixture_native'@'127.0.0.1';"
                 f"GRANT UPDATE ON {database}.two_factor_backup_codes TO 'fixture_native'@'127.0.0.1';"
                 f"GRANT INSERT ON {database}.known_devices TO 'fixture_native'@'127.0.0.1';"
-                f"GRANT INSERT ON {database}.notifications TO 'fixture_native'@'127.0.0.1';")
+                f"GRANT INSERT ON {database}.notifications TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT, UPDATE ON {database}.users TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT ON {database}.user_credentials TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT UPDATE, DELETE ON {database}.pending_signups TO 'fixture_native'@'127.0.0.1';"
+                f"GRANT INSERT, UPDATE ON {database}.email_verification_tokens TO 'fixture_native'@'127.0.0.1';")
 
     database = ["mariadbd", "--no-defaults", f"--datadir={root / 'db'}", f"--socket={socket_path}",
                 f"--pid-file={root / 'db.pid'}", f"--port={db}", "--bind-address=127.0.0.1",
@@ -260,10 +309,15 @@ def verify(runtime, root):
         "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
         "0000000d49444154789c63d81225f21f00050a0222a1fbdaf30000000049454e44ae426082"
     )
-    with process(database, sql_log) as server:
+    mail_user, mail_password = "fixture-sender@example.invalid", secrets.token_urlsafe(24)
+    with smtp_fixture(cert, key, mail_user, mail_password) as smtp, process(database, sql_log) as server:
+        env |= {"DATA_ENOIS_SMTP_HOST": "127.0.0.1", "DATA_ENOIS_SMTP_PORT": str(smtp.server_address[1]),
+                "DATA_ENOIS_SMTP_USERNAME": mail_user,
+                "DATA_ENOIS_SMTP_PASSWORD_FILE": str(private_file(root / "mail-password", mail_password)),
+                "DATA_ENOIS_FRONTEND_ORIGIN": "https://fixture.example.invalid/"}
         wait(lambda: sql("SELECT 1"), server, "MariaDB", sql_log)
         sql("CREATE DATABASE fixture; CREATE DATABASE restored; USE fixture;" + checkpoint_schema
-            + f"INSERT INTO enois_data_state VALUES ('{APP}', 1, 0, '');" + fixture_schema(session_hash, legacy)
+            + f"INSERT INTO enois_data_state VALUES ('{APP}', 1, 0, '');" + fixture_schema(session_hash, legacy, password_hash)
             + f"CREATE USER 'fixture_native'@'127.0.0.1' IDENTIFIED BY '{sql_password}' REQUIRE SSL;"
             + "GRANT SELECT, UPDATE ON fixture.enois_data_state TO 'fixture_native'@'127.0.0.1';"
             + "GRANT INSERT, UPDATE ON fixture.auth_sessions TO 'fixture_native'@'127.0.0.1';"
@@ -426,6 +480,180 @@ def verify(runtime, root):
             assert verify_factor(add_challenge(code), code, 403, newer)["code"] == "ACCOUNT_BANNED"
             sql("UPDATE fixture.user_sanctions SET status='REVOKED' WHERE id='s3'")
 
+            account = "fixture@example.invalid"
+            missing_account = "missing@example.invalid"
+            assert login(account, password, 401, operator)["code"] == "DATA_AUTH"
+            assert login(account, password, 503, newer, headers={})["code"] == "INGRESS_CONTEXT_REQUIRED"
+            sql(f"INSERT INTO fixture.blocked_ips VALUES ('{address}')")
+            assert login(account, password, 403, newer)["code"] == "IP_BLOCKED"
+            sql("DELETE FROM fixture.blocked_ips")
+            unknown = login(missing_account, password, 401, newer)
+            throttled_headers = {**factor_headers, "X-Enois-Client-IP": "192.0.2.13"}
+            for _ in range(5):
+                invalid = login(account, password.strip(), 401, newer, headers=throttled_headers)
+                assert invalid["code"] == unknown["code"] == "INVALID_CREDENTIALS"
+            assert login(account, password, 429, newer, headers=throttled_headers)["code"] == "LOGIN_THROTTLED"
+            browser_cookies = []
+            sign_in = login("  FIXTURE@EXAMPLE.INVALID ", password, 200, newer, cookies=browser_cookies)
+            assert sign_in["user"] == expected and sign_in["accessScope"] == "FULL"
+            assert set(sign_in) == {"user", "accessScope", "expiresAt", "refreshExpiresAt"}
+            browser_tokens = parsed_cookies(browser_cookies)
+            assert len(browser_tokens) == 3
+            assert json.loads(request(SESSION, 200, browser_tokens["enois_session"].value, second_replica)) == expected
+            login_hash = hashlib.sha256(browser_tokens["enois_session"].value.encode()).hexdigest()
+            assert sql(f"SELECT ip FROM fixture.auth_sessions WHERE token='{login_hash}'").strip() == address.encode()
+
+            pending_mail = "pending@example.invalid"
+            mail_token = secrets.token_urlsafe(48)
+            mail_hash = hashlib.sha256(mail_token.encode()).hexdigest()
+            sql("INSERT INTO fixture.pending_signups (id,email,name,birth_date,password_hash,token_hash,"
+                f"expires_at,created_at) VALUES ('pending-fixture', '{pending_mail}', 'Ádmin',"
+                f" '1993-01-01', '{password_hash}', '{mail_hash}', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR),"
+                " CURRENT_TIMESTAMP)")
+            assert login(pending_mail, "incorrect", 401, newer)["code"] == "INVALID_CREDENTIALS"
+            assert login(pending_mail, password, 403, newer)["code"] == "EMAIL_NOT_VERIFIED"
+            sql("UPDATE fixture.pending_signups SET expires_at=DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 SECOND)")
+            assert login(pending_mail, password, 401, newer)["code"] == "INVALID_CREDENTIALS"
+
+            def confirm(token, status, credential=newer, cookies=None):
+                return json.loads(request(EMAIL_VERIFY, status, credential=credential,
+                                          body=json.dumps({"token": token}).encode(), method="POST", cookies=cookies))
+
+            def resend(email, status, *, ip=address, credential=newer):
+                return json.loads(request(EMAIL_RESEND, status, credential=credential,
+                                          body=json.dumps({"email": email}).encode(), method="POST",
+                                          extra_headers={"X-Enois-Client-IP": ip}))
+
+            def verification_link():
+                email = message_from_bytes(smtp.messages.get(timeout=3), policy=policy.default)
+                match = re.search(r"https://fixture\.example\.invalid/auth/verify\?token=(verify_[\w-]+)",
+                                  email.get_body(preferencelist=("plain",)).get_content())
+                assert match, "SMTP message had no verification link for the configured frontend"
+                return match.group(1)
+
+            assert confirm(mail_token, 401, operator)["code"] == "DATA_AUTH"
+            assert confirm("", 400)["code"] == "INVALID_TOKEN"
+            assert confirm("missing", 404)["code"] == "INVALID_TOKEN"
+            assert confirm(mail_token, 410)["code"] == "TOKEN_EXPIRED"
+            assert resend(pending_mail, 401, credential=operator)["code"] == "DATA_AUTH"
+            assert resend("missing", 400)["code"] == "INVALID_EMAIL"
+            neutral = {"id": None, "status": "VERIFICATION_SENT"}
+            assert resend(missing_account, 202) == neutral and smtp.messages.empty()
+            for _ in range(3):
+                assert resend(pending_mail.upper(), 202) == neutral
+                replacement_token = verification_link()
+                assert confirm(mail_token, 404)["code"] == "INVALID_TOKEN"
+                mail_token = replacement_token
+            assert resend(pending_mail, 429)["code"] == "TOO_MANY_REQUESTS"
+            assert resend(missing_account, 429)["code"] == "RATE_LIMITED"
+            sql("UPDATE fixture.pending_signups SET last_sent_at=DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 2 HOUR)")
+            assert resend(pending_mail, 202, ip="192.0.2.23") == neutral
+            mail_token = verification_link()
+            assert sql("SELECT resend_count FROM fixture.pending_signups").strip() == b"1"
+            assert sql(f"SELECT COUNT(*) FROM fixture.users WHERE email='{pending_mail}'").strip() == b"0"
+            activation_cookies = []
+            activated = confirm(f" {mail_token} ", 200, cookies=activation_cookies)
+            activated_user = activated["user"]
+            assert activated_user["email"] == pending_mail and activated_user["username"] == "admin-1"
+            assert activated_user["emailVerified"] and activated_user["hasPassword"]
+            assert activated["accessScope"] == "FULL"
+            active_session = parsed_cookies(activation_cookies)["enois_session"].value
+            assert json.loads(request(SESSION, 200, active_session, second_replica)) == activated_user
+            assert login(pending_mail, password, 200, second_replica)["user"] == activated_user
+            assert confirm(mail_token, 404)["code"] == "INVALID_TOKEN"
+            assert sql(f"SELECT birth_date, terms_accepted_at IS NOT NULL, is_admin FROM fixture.users "
+                       f"WHERE email='{pending_mail}'").strip() == b"1993-01-01\t1\t0"
+
+            sql("UPDATE fixture.user_credentials SET reset_needed=TRUE")
+            reset_cookies = []
+            initial_reset = login(account, password, 200, newer, cookies=reset_cookies)
+            reset = login(account, password, 200, newer, cookies=reset_cookies)
+            assert not reset_cookies and reset["passwordExpired"] is True
+            assert reset["resetToken"] != initial_reset["resetToken"]
+            reset_hash = hashlib.sha256(reset["resetToken"].encode()).hexdigest()
+            assert sql("SELECT token FROM fixture.password_reset_tokens").strip() == reset_hash.encode()
+            sql("UPDATE fixture.user_credentials SET reset_needed=FALSE")
+
+            sql("UPDATE fixture.users SET totp_enabled_at=CURRENT_TIMESTAMP,email_otp_enabled_at=CURRENT_TIMESTAMP "
+                "WHERE id='fixture-user'")
+            mfa_cookies = []
+            app_challenge = login(account, password, 202, newer, cookies=mfa_cookies)
+            assert app_challenge["twoFactorRequired"] is True and app_challenge["method"] == "TOTP"
+            assert not mfa_cookies and smtp.messages.empty()
+            sql(f"UPDATE fixture.user_two_factor_secrets SET totp_secret_encrypted='{ENCRYPTED_TOTP_FIXTURE}', totp_last_step=NULL")
+            counter = time.time_ns() // 30_000_000_000
+            digest = hmac.digest(b"12345678901234567890", counter.to_bytes(8, "big"), "sha1")
+            offset = digest[-1] & 15
+            issued_totp = f"{(int.from_bytes(digest[offset:offset+4], 'big') & 0x7fffffff) % 1_000_000:06}"
+            assert verify_factor(app_challenge["challengeId"], issued_totp, 200, second_replica)["accessScope"] == "FULL"
+
+            sql("UPDATE fixture.users SET totp_enabled_at=NULL")
+            smtp.awaiting_ack.clear()
+            smtp.acknowledge.clear()
+            with ThreadPoolExecutor(max_workers=1) as browser:
+                pending_mail_login = browser.submit(login, account, password, 202, newer, cookies=mfa_cookies)
+                try:
+                    assert smtp.awaiting_ack.wait(3), "SMTP never received the code"
+                    assert json.loads(request(SESSION, 200, session, second_replica)) == expected
+                finally:
+                    smtp.acknowledge.set()
+                email_login = pending_mail_login.result()
+            message = message_from_bytes(smtp.messages.get(timeout=3), policy=policy.default)
+            match = re.search(r"\b\d{6}\b", message.get_body(preferencelist=("plain",)).get_content())
+            assert match and email_login["method"] == "EMAIL" and not mfa_cookies
+            assert verify_factor(email_login["challengeId"], match.group(), 200, second_replica)["accessScope"] == "FULL"
+            count_challenges = sql("SELECT COUNT(*) FROM fixture.two_factor_challenges")
+            smtp.reject_messages = True
+            assert login(account, password, 503, newer)["code"] == "EMAIL_SEND_FAILED"
+            assert sql("SELECT COUNT(*) FROM fixture.two_factor_challenges") == count_challenges
+            legacy_link = secrets.token_urlsafe(48)
+            legacy_link_hash = hashlib.sha256(legacy_link.encode()).hexdigest()
+            sql(f"INSERT INTO fixture.email_verification_tokens VALUES ('{legacy_link_hash}', 'fixture-user', "
+                "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR), NULL, CURRENT_TIMESTAMP)")
+            assert confirm(legacy_link, 503)["code"] == "EMAIL_SEND_FAILED"
+            assert sql(f"SELECT used_at IS NULL FROM fixture.email_verification_tokens "
+                       f"WHERE token='{legacy_link_hash}'").strip() == b"1"
+            assert sql("SELECT email_verified_at IS NULL FROM fixture.users WHERE id='fixture-user'").strip() == b"1"
+            smtp.reject_messages = False
+            smtp.awaiting_ack.clear()
+            smtp.acknowledge.clear()
+            old_mail_replica = grant(key_file.read_bytes(), epoch=1, node="mail-replica")
+            new_mail_replica = grant(key_file.read_bytes(), epoch=2, node="mail-replica")
+            with ThreadPoolExecutor(max_workers=1) as browser:
+                replaced = browser.submit(confirm, legacy_link, 409, old_mail_replica)
+                try:
+                    assert smtp.awaiting_ack.wait(3), "SMTP never received the verification code"
+                    request(SESSION, 200, session, new_mail_replica)
+                finally:
+                    smtp.acknowledge.set()
+                assert replaced.result()["code"] == "DATA_CONFLICT"
+            smtp.messages.get(timeout=3)
+            assert resend(account, 202, ip="192.0.2.23") == neutral
+            assert confirm(legacy_link, 409)["code"] == "TOKEN_ALREADY_USED"
+            legacy_link = verification_link()
+            verification_cookies = []
+            legacy_confirmation = confirm(legacy_link, 200, cookies=verification_cookies)
+            legacy_challenge = legacy_confirmation["twoFactor"]
+            assert legacy_confirmation["user"] is None and legacy_challenge["method"] == "EMAIL"
+            pending_tokens = parsed_cookies(verification_cookies)
+            assert pending_tokens["enois_session"]["max-age"] == pending_tokens["enois_refresh"]["max-age"] == "0"
+            assert pending_tokens["enois_2fa_challenge"].value == legacy_challenge["challengeId"]
+            message = message_from_bytes(smtp.messages.get(timeout=3), policy=policy.default)
+            match = re.search(r"\b\d{6}\b", message.get_body(preferencelist=("plain",)).get_content())
+            assert match and verify_factor(legacy_challenge["challengeId"], match.group(), 200,
+                                           second_replica)["user"]["emailVerified"]
+            assert confirm(legacy_link, 409)["code"] == "TOKEN_ALREADY_USED"
+            sql("UPDATE fixture.users SET email_otp_enabled_at=NULL")
+            expected = {**expected, "emailVerified": True}
+
+            sql("UPDATE fixture.user_sanctions SET status='ACTIVE', type='BAN' WHERE id='s3'")
+            assert login(account, password, 403, newer)["code"] == "ACCOUNT_BANNED"
+            sql("UPDATE fixture.user_sanctions SET type='SUSPENDED' WHERE id='s3'")
+            restricted_login = []
+            assert login(account, password, 200, newer, cookies=restricted_login)["accessScope"] == "SANCTIONS_ONLY"
+            assert parsed_cookies(restricted_login)["enois_refresh"]["max-age"] == "0"
+            sql("UPDATE fixture.user_sanctions SET status='REVOKED' WHERE id='s3'")
+
             request(LOGOUT, 401, logout_session, operator, method="POST")
             request(LOGOUT, 400, logout_session, newer, method="POST")
             request(SESSION, 200, logout_session, newer)
@@ -478,6 +706,9 @@ def verify(runtime, root):
                                       extra_headers=logout_headers)) == expected_logout
             assert json.loads(request(SESSION, 200, new_access, second_replica)) == expected
             assert json.loads(request(SESSION, 200, verified_access, second_replica)) == expected
+            assert json.loads(request(SESSION, 200, browser_tokens["enois_session"].value, second_replica)) == expected
+            assert json.loads(request(SESSION, 200, active_session, second_replica)) == activated_user
+            assert confirm(legacy_link, 409)["code"] == "TOKEN_ALREADY_USED"
             assert verify_factor(email_challenge, code, 409, newer)["code"] == "TWO_FACTOR_CHALLENGE_ALREADY_USED"
             sql("CREATE TRIGGER restored.refresh_failure BEFORE INSERT ON restored.auth_sessions FOR EACH ROW "
                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
@@ -494,8 +725,24 @@ def verify(runtime, root):
                        f"WHERE id='{rollback_factor}'").strip() == b"1"
             assert sql("SELECT used_at IS NULL FROM restored.two_factor_backup_codes "
                        f"WHERE code_hash='{rollback_code_hash}'").strip() == b"1"
-            print("Restored session rotation, second-factor consumption, logout replay, record, thumbnail intent and stale-grant fence "
-                  f"in {time.monotonic() - started:.2f}s")
+        retry_email = "rollback@example.invalid"
+        retry_token = secrets.token_urlsafe(48)
+        retry_hash = hashlib.sha256(retry_token.encode()).hexdigest()
+        sql("INSERT INTO restored.pending_signups (id,email,name,birth_date,password_hash,token_hash,expires_at,created_at) "
+            f"VALUES ('rollback-fixture','{retry_email}','Rollback','1993-01-01','{password_hash}','{retry_hash}',"
+            "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR),CURRENT_TIMESTAMP)")
+        with process(launch, restore_log, {**env, "DATA_MARIADB_DATABASE": "restored"}) as restored:
+            wait(lambda: request("/healthz", 200), restored, "email activation rollback", restore_log)
+            assert confirm(retry_token, 503)["code"] == "DATA_UNAVAILABLE"
+            for table in ("users", "user_credentials"):
+                assert sql(f"SELECT COUNT(*) FROM restored.{table} WHERE email='{retry_email}'").strip() == b"0"
+            assert sql(f"SELECT token_hash FROM restored.pending_signups WHERE email='{retry_email}'").strip() == retry_hash.encode()
+        sql("DROP TRIGGER restored.refresh_failure")
+        with process(launch, restore_log, {**env, "DATA_MARIADB_DATABASE": "restored"}) as restored:
+            wait(lambda: request("/healthz", 200), restored, "recovered email activation", restore_log)
+            assert confirm(retry_token, 200)["user"]["email"] == retry_email
+        print("Native login, second factor, email confirmation and resend, session rotation, logout replay, "
+              f"and thumbnail intent verified. Restore and recovery checks took {time.monotonic() - started:.2f}s.")
 
 
 def main():

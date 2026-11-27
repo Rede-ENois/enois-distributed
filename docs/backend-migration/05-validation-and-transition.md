@@ -27,9 +27,10 @@ browser running the real frontend remain staging acceptance checks.
 
 `scripts/test-native-mariadb.py` starts a disposable MariaDB instance and the
 packaged native `enois-data`. Both connections use verified TLS. The fixture
-creates the columns used by version 1 account sessions and second-factor
-verification, runs the HTTP contract with scoped replica grants, and restores
-a single-transaction SQL dump to a second disposable schema.
+creates the account tables used by version 1 login, sessions, second-factor
+verification and email verification. It runs the HTTP contract with scoped
+replica grants and restores a single-transaction SQL dump to a second
+disposable schema.
 
 ```sh
 python3 scripts/test-native-mariadb.py --runtime target/enois
@@ -45,10 +46,26 @@ The second-factor rehearsal covers encrypted TOTP, email codes, one-time
 recovery codes, the persistent attempt limit, IP blocks, account sanctions,
 concurrent completion across replica grants and rollback of factor consumption
 when a new session fails to insert.
+The login rehearsal checks password hashing and throttling, the reset response,
+and challenge issuance and consumption. It uses a local authenticated STARTTLS
+relay to verify mail delivery, rejection of failed sends and Data Access
+availability during a pending SMTP response.
+The email verification rehearsal activates an existing pending signup once,
+preserves the birth date and terms acceptance, and requires the configured
+second factor for a legacy account link. It checks resend limits, replacement
+of old links, the configured HTTPS verification URL, and rejection of a stale
+workload grant after SMTP delivery. Restoring the backup preserves the new
+account and the consumed legacy proof. A failed session insert rolls back
+activation and leaves the pending confirmation link usable after recovery.
 It requires `mariadb-install-db`, `mariadbd`, `mariadb`, `mariadb-dump` and
 `openssl` on the local test machine.
 
-This rehearsal uses synthetic data. J8 still needs a representative restore,
+On November 27, 2026, a separate disposable MariaDB rehearsal applied all 324
+Flyway migrations packaged in the backend data JAR. Native pending-account
+activation, password login, new-device notification and TOTP challenge issuance
+passed against that schema.
+
+These rehearsals use synthetic data. J8 still needs a representative restore,
 legacy identity and task transition, a compatible Java release rollback,
 and measured release thresholds. Native browser readiness stays gated on J6
 contract parity.

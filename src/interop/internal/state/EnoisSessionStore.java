@@ -8,6 +8,8 @@ public interface EnoisSessionStore {
                                String refreshHash, long now, long expiresAt, long refreshExpiresAt);
     EnoisLogoutRow logout(String scope, String key, String requestHash, String token, String refreshToken);
     EnoisSecondFactorStore secondFactor();
+    EnoisLoginStore login();
+    EnoisEmailVerificationStore emailVerification();
 
     static boolean supports(StateStore store) {
         return store instanceof EnoisSessionStore;

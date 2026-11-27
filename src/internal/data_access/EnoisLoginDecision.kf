@@ -1,0 +1,3 @@
+package internal.data_access
+
+record EnoisLoginDecision(Byte[] response, String challenge, String recipient, String code) { }

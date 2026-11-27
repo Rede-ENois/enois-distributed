@@ -74,7 +74,7 @@ public final class EnoisSecondFactorStore {
         catch (SQLException failure) { throw unavailable(); }
     }
 
-    private EnoisSessionRow readProfile(String userId) throws SQLException {
+    EnoisSessionRow readProfile(String userId) throws SQLException {
         try (var lookup = connection.prepareStatement("""
                 SELECT u.id, u.username, u.name, u.headline, u.email, u.email_verified_at IS NOT NULL,
                        u.totp_enabled_at IS NOT NULL, u.email_otp_enabled_at IS NOT NULL,
@@ -161,7 +161,7 @@ public final class EnoisSecondFactorStore {
         }
     }
 
-    private void insertSession(String userId, EnoisSessionIssue issue) throws SQLException {
+    void insertSession(String userId, EnoisSessionIssue issue) throws SQLException {
         try (var insert = connection.prepareStatement("""
                 INSERT INTO auth_sessions (token, user_id, created_at, expires_at, refresh_token,
                     refresh_expires_at, ip, sanctions_only, sanctions_expires_at)
@@ -181,7 +181,7 @@ public final class EnoisSecondFactorStore {
         }
     }
 
-    private void recordDevice(String userId, String fingerprint, long now) throws SQLException {
+    void recordDevice(String userId, String fingerprint, long now) throws SQLException {
         var savepoint = connection.setSavepoint();
         try (var insert = connection.prepareStatement("""
                 INSERT INTO known_devices (id, user_id, fingerprint, first_seen_at)
