@@ -9,6 +9,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.util.Properties;
 
 /** MariaDB I/O for the native data plane's record, job and media state. */
@@ -118,8 +119,28 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     @Override
     public synchronized EnoisSessionRow readEnoisSession(String storedToken) {
         requireOpen();
+        try {
+            return session(storedToken, false, false);
+        } catch (SQLException error) {
+            throw new IllegalStateException("DATA_STATE: account session storage unavailable");
+        }
+    }
+
+    @Override
+    public synchronized EnoisSessionRow readEnoisRefresh(String storedRefresh) {
+        requireOpen();
+        try {
+            return session(storedRefresh, true, false);
+        } catch (SQLException error) {
+            throw new IllegalStateException("DATA_STATE: account refresh storage unavailable");
+        }
+    }
+
+    private EnoisSessionRow session(String credential, boolean refresh, boolean lock) throws SQLException {
+        String column = refresh ? "s.refresh_token" : "s.token";
         try (var statement = connection.prepareStatement("""
                 SELECT CAST(UNIX_TIMESTAMP(s.expires_at) * 1000 AS SIGNED) AS expires_ms,
+                    CAST(UNIX_TIMESTAMP(COALESCE(s.refresh_expires_at, s.expires_at)) * 1000 AS SIGNED) AS refresh_expires_ms,
                     s.revoked_at IS NOT NULL AS revoked, s.sanctions_only,
                     COALESCE((SELECT type FROM user_sanctions
                         WHERE user_id = s.user_id AND status = 'ACTIVE'
@@ -134,22 +155,77 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
                 FROM auth_sessions s
                 LEFT JOIN users u ON u.id = s.user_id
                 LEFT JOIN user_credentials c ON c.user_id = s.user_id
-                WHERE s.token = ? AND BINARY s.token = BINARY ? AND
-                """ + OWNS_LOCK)) {
-            statement.setString(1, storedToken);
-            statement.setString(2, storedToken);
+                WHERE %s = ? AND BINARY %s = BINARY ? AND
+                """.formatted(column, column) + OWNS_LOCK + (lock ? " FOR UPDATE" : ""))) {
+            statement.setString(1, credential);
+            statement.setString(2, credential);
             statement.setString(3, app);
             try (var result = statement.executeQuery()) {
                 if (!result.next()) return EnoisSessionRow.missing();
-                return new EnoisSessionRow(true, result.getLong("expires_ms"), result.getBoolean("revoked"),
+                return new EnoisSessionRow(true, result.getLong("expires_ms"), result.getLong("refresh_expires_ms"),
+                        result.getBoolean("revoked"),
                         result.getBoolean("sanctions_only"), result.getString("sanction"), result.getString("profile_id"),
                         result.getString("username"), result.getString("name"), result.getString("headline"),
                         result.getString("email"), result.getBoolean("email_verified"), result.getBoolean("totp"),
                         result.getBoolean("email_otp"), result.getBoolean("federated_second_factor"),
                         result.getBoolean("has_password"), result.getBoolean("onboarding_completed"));
             }
+        }
+    }
+
+    @Override
+    public synchronized boolean revokeEnoisRefresh(String storedRefresh, EnoisSessionRow prior, long now) {
+        return rotateEnoisRefresh(storedRefresh, prior, "", "", now, 0, 0);
+    }
+
+    @Override
+    public synchronized boolean rotateEnoisRefresh(String storedRefresh, EnoisSessionRow prior, String accessHash,
+                                                   String refreshHash, long now, long expiresAt, long refreshExpiresAt) {
+        requireOpen();
+        try {
+            connection.setAutoCommit(false);
+            var current = session(storedRefresh, true, true);
+            boolean rotated = current.equals(prior) && current.refreshExpiresAtMillis() > System.currentTimeMillis()
+                    && revokeRefresh(storedRefresh, now);
+            if (rotated && !accessHash.isEmpty()) {
+                insertSession(current.id(), accessHash, refreshHash, now, expiresAt, refreshExpiresAt);
+            }
+            connection.commit();
+            connection.setAutoCommit(true);
+            return rotated;
         } catch (SQLException error) {
-            throw new IllegalStateException("DATA_STATE: account session storage unavailable");
+            try { connection.rollback(); } catch (SQLException ignored) { }
+            close();
+            throw new IllegalStateException("DATA_STATE: refresh transaction failed; outcome may be unknown");
+        }
+    }
+
+    private boolean revokeRefresh(String credential, long now) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                UPDATE auth_sessions SET revoked_at = ?
+                WHERE refresh_token = ? AND BINARY refresh_token = BINARY ? AND revoked_at IS NULL
+                """)) {
+            statement.setTimestamp(1, new Timestamp(now));
+            statement.setString(2, credential);
+            statement.setString(3, credential);
+            return statement.executeUpdate() == 1;
+        }
+    }
+
+    private void insertSession(String user, String accessHash, String refreshHash, long now, long expiresAt,
+                               long refreshExpiresAt) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO auth_sessions (token, user_id, created_at, expires_at, refresh_token, refresh_expires_at,
+                    sanctions_only)
+                VALUES (?, ?, ?, ?, ?, ?, FALSE)
+                """)) {
+            statement.setString(1, accessHash);
+            statement.setString(2, user);
+            statement.setTimestamp(3, new Timestamp(now));
+            statement.setTimestamp(4, new Timestamp(expiresAt));
+            statement.setString(5, refreshHash);
+            statement.setTimestamp(6, new Timestamp(refreshExpiresAt));
+            statement.executeUpdate();
         }
     }
 

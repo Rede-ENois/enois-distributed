@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Verify native session reads, owner fencing and SQL restore with disposable MariaDB data."""
+"""Verify native browser sessions, owner fencing and SQL restore with disposable MariaDB data."""
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
 import hmac
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 APP = "enois-backend"
 SESSION = "/internal/data/v1/session"
 LOGOUT = "/internal/data/v1/browser/logout"
+REFRESH = "/internal/data/v1/browser/refresh"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -103,7 +105,8 @@ def fixture_schema(token_hash, legacy_token):
     CREATE TABLE auth_sessions (
       token VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci PRIMARY KEY,
       user_id VARCHAR(255), expires_at TIMESTAMP, revoked_at TIMESTAMP NULL, sanctions_only BOOLEAN,
-      refresh_token VARCHAR(255) UNIQUE
+      refresh_token VARCHAR(255) UNIQUE, refresh_expires_at TIMESTAMP NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     ) ENGINE=InnoDB;
     CREATE TABLE idempotency_keys (
       id BIGINT AUTO_INCREMENT PRIMARY KEY, user_id VARCHAR(255) NOT NULL, method VARCHAR(16) NOT NULL,
@@ -114,7 +117,7 @@ def fixture_schema(token_hash, legacy_token):
     INSERT INTO users VALUES ('fixture-user', 'fixture', 'Test "profile"', NULL, 'fixture@example.invalid',
       NULL, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
     INSERT INTO user_credentials VALUES ('fixture-user', FALSE);
-    INSERT INTO auth_sessions VALUES
+    INSERT INTO auth_sessions (token, user_id, expires_at, revoked_at, sanctions_only, refresh_token) VALUES
       ('{token_hash}', 'fixture-user', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR), NULL, FALSE, NULL),
       ('{legacy_token}', 'fixture-user', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR), NULL, FALSE, NULL);
     """
@@ -154,7 +157,7 @@ def verify(runtime, root):
     sql_log, native_log, restore_log = (root / name for name in ("sql.log", "native.log", "restore.log"))
     launch = [runtime / "bin/enois-data"]
 
-    def request(path, status, token=None, credential=None, body=None, *, method=None, extra_headers=None):
+    def request(path, status, token=None, credential=None, body=None, *, method=None, extra_headers=None, cookies=None):
         headers = dict(extra_headers or {})
         if credential:
             headers["Authorization"] = f"Bearer {credential}"
@@ -167,24 +170,27 @@ def verify(runtime, root):
         except HTTPError as error:
             reply = error
         with reply:
-            assert reply.code == status, f"{path} returned {reply.code}, expected {status}"
-            if path in (SESSION, LOGOUT):
+            acceptable = status if isinstance(status, tuple) else (status,)
+            assert reply.code in acceptable, f"{path} returned {reply.code}, expected {status}"
+            if path in (SESSION, LOGOUT, REFRESH):
                 assert reply.headers.get("X-Enois-Data-Protocol") == "1", "missing protocol header"
                 assert reply.headers.get("Cache-Control") == "no-store", "missing no-store"
             if path == LOGOUT and status in (200, 400, 409):
-                cookies = reply.headers.get_all("Set-Cookie")
-                assert [cookie.split("=")[0] for cookie in cookies] == [
+                cleared = reply.headers.get_all("Set-Cookie")
+                assert [cookie.split("=")[0] for cookie in cleared] == [
                     "enois_session", "enois_refresh", "enois_2fa_challenge"]
-                assert all("Max-Age=0" in cookie and "Secure" in cookie and "HttpOnly" in cookie for cookie in cookies)
+                assert all("Max-Age=0" in cookie and "Secure" in cookie and "HttpOnly" in cookie for cookie in cleared)
+            if path == REFRESH and cookies is not None:
+                cookies.extend(reply.headers.get_all("Set-Cookie") or [])
             return reply.read()
 
     def sql(query):
         return execute(client, input=query.encode())
 
-    def add_session(token, refresh=None):
+    def add_session(token, refresh=None, *, legacy=False):
         token_hash = hashlib.sha256(token.encode()).hexdigest()
-        refresh_value = "NULL" if not refresh else "'" + hashlib.sha256(refresh.encode()).hexdigest() + "'"
-        sql("INSERT INTO fixture.auth_sessions VALUES "
+        refresh_value = "NULL" if not refresh else "'" + (refresh if legacy else hashlib.sha256(refresh.encode()).hexdigest()) + "'"
+        sql("INSERT INTO fixture.auth_sessions (token, user_id, expires_at, revoked_at, sanctions_only, refresh_token) VALUES "
             f"('{token_hash}', 'fixture-user', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR), NULL, FALSE, {refresh_value})")
         return token_hash
 
@@ -202,13 +208,17 @@ def verify(runtime, root):
             + f"INSERT INTO enois_data_state VALUES ('{APP}', 1, 0, '');" + fixture_schema(session_hash, legacy)
             + f"CREATE USER 'fixture_native'@'127.0.0.1' IDENTIFIED BY '{sql_password}' REQUIRE SSL;"
             + "GRANT SELECT, UPDATE ON fixture.enois_data_state TO 'fixture_native'@'127.0.0.1';"
-            + "GRANT UPDATE ON fixture.auth_sessions TO 'fixture_native'@'127.0.0.1';"
+            + "GRANT INSERT, UPDATE ON fixture.auth_sessions TO 'fixture_native'@'127.0.0.1';"
             + "GRANT INSERT ON fixture.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
             + "GRANT SELECT ON fixture.* TO 'fixture_native'@'127.0.0.1';")
         logout_session, logout_refresh, refresh_session, rollback_session = (secrets.token_urlsafe() for _ in range(4))
         add_session(logout_session)
         add_session(refresh_session, logout_refresh)
         rollback_hash = add_session(rollback_session)
+        before_rotation, rotation_token = (secrets.token_urlsafe() for _ in range(2))
+        prior_hash = add_session(before_rotation, rotation_token)
+        sql("UPDATE fixture.auth_sessions SET expires_at=DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 SECOND),"
+            f"refresh_expires_at=DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR) WHERE token='{prior_hash}'")
         logout_headers = {"Idempotency-Key": "logout-fixture", "X-Enois-Refresh-Token": logout_refresh}
         legacy_scope = "session:" + hashlib.sha256(json.dumps(logout_session).encode()).hexdigest()
         legacy_hash = hashlib.sha256(json.dumps({"token": legacy_scope}, separators=(",", ":")).encode()).hexdigest()
@@ -237,6 +247,60 @@ def verify(runtime, root):
                     f"expires_at=DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 HOUR) WHERE token='{session_hash}'")
             request(SESSION, 200, session, newer)
             request(SESSION, 409, session, normal)
+            rotation_headers = {"X-Enois-Refresh-Token": rotation_token}
+            request(REFRESH, 401, credential=operator, method="POST", extra_headers=rotation_headers)
+            request(REFRESH, 409, credential=normal, method="POST", extra_headers=rotation_headers)
+            request(REFRESH, 405, credential=newer, extra_headers=rotation_headers)
+            missing = request(REFRESH, 400, credential=newer, method="POST")
+            assert json.loads(missing)["code"] == "INVALID_REFRESH_TOKEN"
+            request(REFRESH, 400, credential=newer, method="POST", body=b"{", extra_headers=rotation_headers)
+            request(REFRESH, 413, credential=newer, method="POST", body=b"x" * 16385, extra_headers=rotation_headers)
+            stored_refresh = hashlib.sha256(rotation_token.encode()).hexdigest()
+            request(REFRESH, 401, credential=newer, method="POST", body=json.dumps({"refreshToken": stored_refresh}).encode(),
+                    extra_headers=rotation_headers)
+            sql("INSERT INTO fixture.user_sanctions VALUES ('s2', 'fixture-user', 'SUSPENDED', 'ACTIVE', CURRENT_TIMESTAMP)")
+            request(REFRESH, 401, credential=newer, method="POST", extra_headers=rotation_headers)
+            sql("UPDATE fixture.user_sanctions SET status='REVOKED' WHERE id='s2'")
+            legacy_refresh = "Legacy_" + secrets.token_urlsafe()
+            add_session(secrets.token_urlsafe(), legacy_refresh, legacy=True)
+            assert json.loads(request(REFRESH, 200, credential=newer, method="POST",
+                                      body=json.dumps({"refreshToken": legacy_refresh}).encode(),
+                                      extra_headers={"X-Enois-Refresh-Token": "ignored"}))["user"] == expected
+            lost_verification = secrets.token_urlsafe()
+            add_session(secrets.token_urlsafe(), lost_verification)
+            sql("UPDATE fixture.users SET federated_second_factor_at=NULL WHERE id='fixture-user'")
+            response = request(REFRESH, 403, credential=newer, method="POST",
+                               extra_headers={"X-Enois-Refresh-Token": lost_verification})
+            assert json.loads(response)["code"] == "EMAIL_NOT_VERIFIED"
+            sql("UPDATE fixture.users SET federated_second_factor_at=CURRENT_TIMESTAMP WHERE id='fixture-user'")
+            request(REFRESH, 401, credential=newer, method="POST", extra_headers={"X-Enois-Refresh-Token": lost_verification})
+            rotated_cookies = ([], [])
+            with ThreadPoolExecutor(max_workers=2) as replicas:
+                outcomes = [replicas.submit(request, REFRESH, (200, 401), credential=workload, method="POST",
+                                            extra_headers=rotation_headers, cookies=cookies)
+                            for workload, cookies in zip((newer, second_replica), rotated_cookies)]
+                responses = [json.loads(outcome.result()) for outcome in outcomes]
+            assert sum(response.get("code") == "INVALID_REFRESH_TOKEN" for response in responses) == 1
+            issued, = [response for response in responses if response.get("accessScope") == "FULL"]
+            assert issued["user"] == expected and set(issued) == {"user", "accessScope", "expiresAt", "refreshExpiresAt"}
+            cookie_values, = [cookies for cookies in rotated_cookies if cookies]
+            assert len(cookie_values) == 3
+            cookies = SimpleCookie()
+            for cookie in cookie_values:
+                cookies.load(cookie)
+            assert list(cookies) == ["enois_session", "enois_refresh", "enois_2fa_challenge"]
+            assert all(cookie["secure"] and cookie["httponly"] and cookie["path"] == "/" for cookie in cookies.values())
+            assert cookies["enois_session"]["samesite"] == "Lax" and cookies["enois_refresh"]["samesite"] == "Strict"
+            assert int(cookies["enois_refresh"]["max-age"]) > int(cookies["enois_session"]["max-age"]) > 0
+            assert cookies["enois_2fa_challenge"]["max-age"] == "0"
+            new_access = cookies["enois_session"].value
+            new_refresh = cookies["enois_refresh"].value
+            assert json.loads(request(SESSION, 200, new_access, second_replica)) == expected
+            request(REFRESH, 401, credential=newer, method="POST", extra_headers=rotation_headers)
+            new_hash = hashlib.sha256(new_access.encode()).hexdigest()
+            new_refresh_hash = hashlib.sha256(new_refresh.encode()).hexdigest()
+            assert sql(f"SELECT revoked_at IS NOT NULL FROM fixture.auth_sessions WHERE token='{prior_hash}'").strip() == b"1"
+            assert sql(f"SELECT refresh_token FROM fixture.auth_sessions WHERE token='{new_hash}'").strip() == new_refresh_hash.encode()
             request(LOGOUT, 401, logout_session, operator, method="POST")
             request(LOGOUT, 400, logout_session, newer, method="POST")
             request(SESSION, 200, logout_session, newer)
@@ -266,7 +330,7 @@ def verify(runtime, root):
                             "--single-transaction", "fixture"])
             execute(client + ["restored"], input=dump)
             sql("GRANT SELECT, UPDATE ON restored.enois_data_state TO 'fixture_native'@'127.0.0.1';"
-                "GRANT UPDATE ON restored.auth_sessions TO 'fixture_native'@'127.0.0.1';"
+                "GRANT INSERT, UPDATE ON restored.auth_sessions TO 'fixture_native'@'127.0.0.1';"
                 "GRANT INSERT ON restored.idempotency_keys TO 'fixture_native'@'127.0.0.1';"
                 "GRANT SELECT ON restored.* TO 'fixture_native'@'127.0.0.1';")
         started = time.monotonic()
@@ -279,7 +343,12 @@ def verify(runtime, root):
             request(SESSION, 401, logout_session, newer)
             assert json.loads(request(LOGOUT, 200, logout_session, newer, method="POST",
                                       extra_headers=logout_headers)) == expected_logout
-            print(f"Restored the session, logout replay, record and stale-grant fence in {time.monotonic() - started:.2f}s")
+            assert json.loads(request(SESSION, 200, new_access, second_replica)) == expected
+            sql("CREATE TRIGGER restored.refresh_failure BEFORE INSERT ON restored.auth_sessions FOR EACH ROW "
+                "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
+            request(REFRESH, 503, credential=newer, method="POST", extra_headers={"X-Enois-Refresh-Token": new_refresh})
+            assert sql(f"SELECT revoked_at IS NULL FROM restored.auth_sessions WHERE token='{new_hash}'").strip() == b"1"
+            print(f"Restored session rotation, logout replay, record and stale-grant fence in {time.monotonic() - started:.2f}s")
 
 
 def main():

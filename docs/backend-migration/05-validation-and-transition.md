@@ -27,7 +27,7 @@ browser running the real frontend remain staging acceptance checks.
 
 `scripts/test-native-mariadb.py` starts a disposable MariaDB instance and the
 packaged native `enois-data`. Both connections use verified TLS. The fixture
-creates the columns used by version 1 account session lookup and logout, runs
+creates the columns used by version 1 account session lookup, refresh and logout, runs
 the HTTP contract with scoped replica grants, and restores a single-transaction
 SQL dump to a second disposable schema.
 
@@ -35,10 +35,11 @@ SQL dump to a second disposable schema.
 python3 scripts/test-native-mariadb.py --runtime target/enois
 ```
 
-The test checks revoked and expired sessions, sanctions, access and refresh
-revocation, all three clearing cookies, compatibility with the Java logout
-replay row, and rollback of revocation when the replay insert fails. After
-restore it verifies the committed logout replay and stale workload fence.
+The test checks revoked and expired sessions, sanctions, concurrent refreshes
+from two replicas, token hashes at rest, cookie attributes and legacy refresh
+compatibility. It also verifies the Java logout replay row, the rollback of
+revocation when an insert fails and the recovery of rotated sessions, logout
+replay and workload fencing after restore.
 It requires `mariadb-install-db`, `mariadbd`, `mariadb`, `mariadb-dump` and
 `openssl` on the local test machine.
 

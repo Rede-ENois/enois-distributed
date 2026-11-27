@@ -96,7 +96,8 @@ public final class DataHttpListener implements AutoCloseable {
             }
             String path = exchange.getRequestURI().getRawPath();
             boolean logout = path.equals("/internal/data/v1/browser/logout");
-            boolean accountSession = logout || path.equals("/internal/data/v1/session");
+            boolean refresh = path.equals("/internal/data/v1/browser/refresh");
+            boolean accountSession = logout || refresh || path.equals("/internal/data/v1/session");
             if (exchange.getRequestURI().getRawQuery() != null) path += "?" + exchange.getRequestURI().getRawQuery();
             HttpResponse response;
             try {
@@ -108,8 +109,8 @@ public final class DataHttpListener implements AutoCloseable {
                 }
                 if (accountSession) {
                     copySingleHeader(exchange, request, "X-Session-Token");
+                    if (logout || refresh) copySingleHeader(exchange, request, "X-Enois-Refresh-Token");
                     if (logout) {
-                        copySingleHeader(exchange, request, "X-Enois-Refresh-Token");
                         copySingleHeader(exchange, request, "Idempotency-Key");
                     }
                 }
@@ -121,9 +122,9 @@ public final class DataHttpListener implements AutoCloseable {
             }
             for (var header : response.getHeadersList()) {
                 var name = header.getName().toLowerCase(Locale.ROOT);
-                if (DATA_RESPONSE_HEADERS.contains(name)) {
+                if (DATA_RESPONSE_HEADERS.contains(name) || (refresh && name.equals("retry-after"))) {
                     exchange.getResponseHeaders().set(header.getName(), header.getValue());
-                } else if (logout && name.equals("set-cookie")) {
+                } else if ((logout || refresh) && name.equals("set-cookie")) {
                     exchange.getResponseHeaders().add(header.getName(), header.getValue());
                 }
             }
