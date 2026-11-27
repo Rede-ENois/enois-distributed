@@ -30,9 +30,9 @@ class EnoisPosts {
         if (request.getMethod() != "GET") { return this.method() }
         if (!id.matches("[A-Za-z0-9_.-]{1,255}")) { return this.notFound() }
         var now = System.currentTimeMillis()
-        var user = this.viewer(sessions, request, now)
+        var user = resolveEnoisSession(sessions, request, now)
         var viewerId = ""
-        if (user.found() && this.verified(user)) { viewerId = user.id() }
+        if (user.found() && verifiedEnoisIdentity(user)) { viewerId = user.id() }
         var body = posts.read(id, viewerId, now)
         if (body.isEmpty()) { return this.notFound() }
         return EnoisSessionCodec.commandResponse(200, body)
@@ -40,15 +40,15 @@ class EnoisPosts {
 
     public Byte[] publish(EnoisPostStore posts, EnoisSessionStore sessions, HttpRequest request) {
         if (request.getMethod() != "POST") { return this.method() }
-        if (this.forcedPanic || posts.panic()) {
+        if (this.panic(posts)) {
             return EnoisSessionCodec.error(429, "PANIC_MODE", "Escritas temporariamente bloqueadas pelo modo panico.")
         }
         var now = System.currentTimeMillis()
-        var session = this.viewer(sessions, request, now)
+        var session = resolveEnoisSession(sessions, request, now)
         if (!session.found() || session.id().isEmpty()) {
             return EnoisSessionCodec.error(401, "UNAUTHENTICATED", "Sessao invalida ou expirada.")
         }
-        if (!this.verified(session)) {
+        if (!verifiedEnoisIdentity(session)) {
             return EnoisSessionCodec.error(403, "EMAIL_NOT_VERIFIED", "Confirme sua identidade para publicar.")
         }
         var input = EnoisPostCodec.input(request)
@@ -117,23 +117,25 @@ class EnoisPosts {
         return EnoisSessionCodec.commandResponse(201, posts.publish(id, user, topic, text, input, now, key, hash))
     }
 
-    private EnoisSessionRow viewer(EnoisSessionStore sessions, HttpRequest request, Long now) {
-        var token = DataCodec.header(request, "X-Session-Token").trim()
-        if (token.isEmpty() || token.length > 255) { return EnoisSessionRow.missing() }
-        var row = sessions.readEnoisSession(DataCodec.hash(token))
-        if (!row.found() && !EnoisSessionCodec.storedHash(token)) { row = sessions.readEnoisSession(token) }
-        var sanction = row.sanction()
-        if (!row.found() || row.revoked() || row.sanctionsOnly() || row.expiresAtMillis() <= now
-                || sanction == "SUSPENDED" || sanction == "BAN" || sanction == "PERMABAN") {
-            return EnoisSessionRow.missing()
-        }
-        return row
-    }
-
-    private Bool verified(EnoisSessionRow user) {
-        return user.emailVerified() || user.totp() || user.emailOtp() || user.federatedSecondFactor()
-    }
+    public Bool panic(EnoisPostStore posts) { return this.forcedPanic || posts.panic() }
 
     private Byte[] notFound() { return EnoisSessionCodec.error(404, "POST_NOT_FOUND", "Post nao encontrado.") }
     private Byte[] method() { return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.") }
+}
+
+EnoisSessionRow resolveEnoisSession(EnoisSessionStore sessions, HttpRequest request, Long now) {
+    var token = DataCodec.header(request, "X-Session-Token").trim()
+    if (token.isEmpty() || token.length > 255) { return EnoisSessionRow.missing() }
+    var row = sessions.readEnoisSession(DataCodec.hash(token))
+    if (!row.found() && !EnoisSessionCodec.storedHash(token)) { row = sessions.readEnoisSession(token) }
+    var sanction = row.sanction()
+    if (!row.found() || row.revoked() || row.sanctionsOnly() || row.expiresAtMillis() <= now
+            || sanction == "SUSPENDED" || sanction == "BAN" || sanction == "PERMABAN") {
+        return EnoisSessionRow.missing()
+    }
+    return row
+}
+
+Bool verifiedEnoisIdentity(EnoisSessionRow user) {
+    return user.emailVerified() || user.totp() || user.emailOtp() || user.federatedSecondFactor()
 }

@@ -24,19 +24,25 @@ final class EnoisCommandSql {
 
     static void complete(Connection connection, String scope, String route, String key, String hash, String response,
                          long now) throws SQLException {
+        complete(connection, scope, route, key, hash, 201, response, now);
+    }
+
+    static void complete(Connection connection, String scope, String route, String key, String hash, int status,
+                         String response, long now) throws SQLException {
         try (var receipt = connection.prepareStatement("""
                 INSERT INTO idempotency_keys (user_id, method, route, idempotency_key, request_hash,
                   status, response_status, response_body, created_at, expires_at, completed_at)
-                VALUES (?, 'POST', ?, ?, ?, 'COMPLETED', 201, ?, ?, ?, ?)
+                VALUES (?, 'POST', ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?)
                 """)) {
             receipt.setString(1, scope);
             receipt.setString(2, route);
             receipt.setString(3, key);
             receipt.setString(4, hash);
-            receipt.setString(5, response);
-            receipt.setTimestamp(6, new Timestamp(now));
-            receipt.setTimestamp(7, new Timestamp(now + 86_400_000L));
-            receipt.setTimestamp(8, new Timestamp(now));
+            receipt.setInt(5, status);
+            receipt.setString(6, response);
+            receipt.setTimestamp(7, new Timestamp(now));
+            receipt.setTimestamp(8, new Timestamp(now + 86_400_000L));
+            receipt.setTimestamp(9, new Timestamp(now));
             receipt.executeUpdate();
         }
     }

@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import ExitStack, closing
+from datetime import datetime
 import hashlib
 from email import message_from_bytes, policy
 from http.client import HTTPConnection
@@ -22,6 +23,7 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, HTTPCookieProcessor, Request, build_opener
+from zoneinfo import ZoneInfo
 
 from smtp_fixture import start_smtp_fixture
 
@@ -210,7 +212,7 @@ def main():
             "pending_signups": "INSERT, UPDATE, DELETE", "email_verification_tokens": "INSERT, UPDATE",
             "signup_challenge_nonces": "INSERT, DELETE", "two_factor_challenges": "INSERT, UPDATE, DELETE",
             "user_two_factor_secrets": "UPDATE", "two_factor_backup_codes": "UPDATE",
-            "password_reset_tokens": "INSERT, DELETE", "known_devices": "INSERT", "notifications": "INSERT",
+            "password_reset_tokens": "INSERT, DELETE", "known_devices": "INSERT", "notifications": "INSERT, UPDATE",
             "posts": "INSERT", "post_tags": "INSERT", "outbox_events": "INSERT",
         }.items():
             sql(f"GRANT {privileges} ON j6.{table} TO {native_user};")
@@ -254,11 +256,42 @@ def main():
         digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 120000)
         salt_text, digest_text = (base64.b64encode(value).decode() for value in (salt, digest))
         seed = root / "seed.sql"
+        local_day = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y")
         seed.write_text("insert into users (id, username, name, email, open_to_work, is_mentor, created_at, updated_at,"
                         " email_verified_at, birth_date) values ('j6-user','j6-user','J6',"
                         f"'{account}',false,false,timestamp '2020-01-01 00:00:00',current_timestamp,current_timestamp, date '1990-01-01');\n"
                         "insert into user_credentials (user_id,email,password_hash,created_at,updated_at) "
-                        f"values ('j6-user','{account}','120000:{salt_text}:{digest_text}',current_timestamp,current_timestamp);\n")
+                        f"values ('j6-user','{account}','120000:{salt_text}:{digest_text}',current_timestamp,current_timestamp);\n"
+                        "INSERT INTO users (id,username,name,email,open_to_work,is_mentor,created_at,updated_at) VALUES "
+                        "('notice-author','notice-author','Fixture Actor','actor@example.invalid',FALSE,FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),"
+                        "('notice-muted','notice-muted','Hidden Actor','hidden@example.invalid',FALSE,FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO corporate_profiles (user_id,username,name,status,created_at,updated_at)"
+                        " VALUES ('notice-author','fixture-work','Fixture Work','ACTIVE',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO user_blocks (blocker_id,blocked_id,created_at)"
+                        " VALUES ('notice-muted','j6-user',CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO user_mutes (muter_id,muted_id,created_at) VALUES "
+                        "('j6-user','notice-mute-only',CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO communities (id,name,description,created_by,created_at,updated_at)"
+                        " VALUES ('notice-community','Fixture Community','Fixture','j6-user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO groups (id,slug,name,owner_id,status,created_at,updated_at)"
+                        " VALUES ('notice-group','notice-group','Fixture Group','j6-user','ACTIVE',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO events (id,title,date,time,format,host,created_by,created_at,updated_at)"
+                        f" VALUES ('notice-event','Fixture Event','{local_day}','19:00','ONLINE','Fixture','j6-user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO event_attendees (event_id,user_id,responded_at)"
+                        " VALUES ('notice-event','j6-user',CURRENT_TIMESTAMP);\n"
+                        "INSERT INTO notifications (id,user_id,kind,actor_id,title,is_read,href,created_at,actor_count) VALUES "
+                        "('notice-job','j6-user','JOB_INTERVIEW','notice-author','Work',FALSE,NULL,TIMESTAMP '2020-01-03 00:00:00',2),"
+                        "('notice-shared','j6-user','SEGURANCA',NULL,'Shared',FALSE,NULL,TIMESTAMP '2020-01-03 00:00:00',1),"
+                        "('notice-social','j6-user','NEW_COMMUNITY_PROJECT','notice-author','Community',FALSE,"
+                        "'/comunidades/notice-community',TIMESTAMP '2020-01-02 00:00:00',1),"
+                        "('notice-hidden','j6-user','SYSTEM_NOTICE','notice-muted','Hidden',FALSE,NULL,TIMESTAMP '2020-01-01 00:00:00',1),"
+                        "('notice-muted-only','j6-user','SYSTEM_NOTICE','notice-mute-only','Muted',FALSE,NULL,TIMESTAMP '2020-01-01 00:00:00',1),"
+                        "('notice-group-post','j6-user','GROUP_NEW_POST','notice-author','Group',FALSE,"
+                        "'/grupos/notice-group',TIMESTAMP '2020-01-01 00:00:00',1),"
+                        "('notice-attendance','j6-user','EVENT_NEXT_OCCURRENCE','notice-author','Event',FALSE,"
+                        "'/eventos?evento=notice-event',TIMESTAMP '2020-01-01 00:00:00',1),"
+                        "('notice-message','j6-user','NEW_MESSAGE','notice-author','Chat',FALSE,NULL,TIMESTAMP '2020-01-01 00:00:00',1),"
+                        "('notice-other','notice-author','SEGURANCA',NULL,'Other account',FALSE,NULL,TIMESTAMP '2020-01-01 00:00:00',1);\n")
         if args.native_mariadb:
             sql("USE j6;" + seed.read_text())
             start("data", [runtime / "enois-data"], native_settings)
@@ -371,6 +404,12 @@ def main():
         assert preflight["Access-Control-Allow-Origin"] == origin
         assert preflight["Access-Control-Allow-Credentials"] == "true"
         auth_headers = {"Content-Type": "application/json", "X-CSRF-Protection": "1"}
+        request("/notifications", 401, client=bare)
+        request("/notifications/unread-summary", 401, client=bare)
+        request("/notifications/notice-social/read", 405, client=bare)
+        request("/notifications/notice-social/archive", 404, "POST", b"", client=bare)
+        if not args.native_mariadb:
+            request("/feed", 401, client=bare)
 
         registration_jar = CookieJar()
         registration = build_opener(HTTPSHandler(context=public), HTTPCookieProcessor(registration_jar))
@@ -415,6 +454,53 @@ def main():
         assert json.loads(login)["user"]["id"] == "j6-user"
         assert "token" not in json.loads(login) and "refreshToken" not in json.loads(login)
 
+        _, notices = request("/notifications", 200)
+        by_id = {notice["id"]: notice for notice in json.loads(notices)["items"]}
+        assert {"notice-job", "notice-shared", "notice-social", "notice-message"} <= by_id.keys()
+        assert not {"notice-hidden", "notice-muted-only", "notice-other"}.intersection(by_id)
+        assert by_id["notice-job"]["actorIdentity"] == "CORPORATE" and by_id["notice-job"]["actorName"] == "Fixture Work"
+        assert by_id["notice-job"]["actorCount"] == 2
+        assert by_id["notice-shared"]["actorId"] is None and by_id["notice-shared"]["context"] == "SHARED"
+        assert by_id["notice-social"]["place"]["name"] == "Fixture Community"
+        assert by_id["notice-group-post"]["place"]["name"] == "Fixture Group"
+        assert by_id["notice-attendance"]["eventDate"] == datetime.strptime(local_day, "%d/%m/%Y").date().isoformat()
+        _, summary = request("/notifications/unread-summary?context=SOCIAL", 200)
+        observed = json.loads(summary)
+        assert observed["byModule"]["COMMUNITY_PROJECTS"] == 1 and "MESSAGES" not in observed["byModule"]
+        assert observed["byCommunity"] == {"notice-community": 1}
+        assert observed["eventsToday"] == 1
+        _, job_notices = request("/notifications?context=PROFESSIONAL&limit=20", 200)
+        assert {"notice-job", "notice-shared"} <= {item["id"] for item in json.loads(job_notices)["items"]}
+        assert "notice-social" not in {item["id"] for item in json.loads(job_notices)["items"]}
+        request("/notifications?context=wrong", 400)
+        request("/notifications?cursor=bad%21", 400)
+        seen_notices = set()
+        query = "/notifications?context=PROFESSIONAL&limit=1"
+        for _ in range(10):
+            _, body = request(query, 200)
+            current = json.loads(body)
+            ids = {item["id"] for item in current["items"]}
+            assert not seen_notices.intersection(ids)
+            seen_notices.update(ids)
+            if current["nextCursor"] is None:
+                break
+            query = "/notifications?context=PROFESSIONAL&limit=1&cursor=" + current["nextCursor"]
+        assert {"notice-job", "notice-shared"} <= seen_notices
+
+        read_headers = auth_headers | {"Idempotency-Key": "notice-read-fixture"}
+        read_path = "/notifications/notice-social/read"
+        request(read_path, 403, "POST", b"", {"Idempotency-Key": "missing-csrf"})
+        request(read_path, 400, "POST", b"", auth_headers)
+        request(read_path, 403, "POST", b"", read_headers, registration)
+        _, marked = request(read_path, 200, "POST", b"", read_headers)
+        assert json.loads(marked) == {"id": "notice-social", "status": "READ"}
+        _, read_replay = request(read_path, 200, "POST", b"", read_headers)
+        assert marked == read_replay
+        request("/notifications/notice-job/read", 409, "POST", b"", read_headers)
+        request("/notifications/read-all", 200, "POST", b"", auth_headers | {"Idempotency-Key": "notice-all-fixture"})
+        _, cleared = request("/notifications/unread-summary", 200)
+        assert json.loads(cleared)["total"] == 0
+
         old_refresh = next(cookie.value for cookie in jar if cookie.name == "enois_refresh")
         request("/auth/refresh", 403, "POST", b"")
         request("/auth/refresh", 200, "POST", b"", auth_headers)
@@ -438,6 +524,9 @@ def main():
         writes, result = request("/feed/posts", 201, "POST", publication, idem)
         post_id = json.loads(result)["id"]
         post = "/feed/posts/" + post_id
+        if not args.native_mariadb:
+            _, feed = request("/v1/feed?tab=RECENT&limit=1&type=INSIGHT", 200)
+            assert [item["id"] for item in json.loads(feed)["items"]] == [post_id]
         if args.native_mariadb:
             assert re.fullmatch(r"post_[a-f0-9]{32}", post_id)
             _, long_view = request(post, 200)
@@ -527,6 +616,9 @@ def main():
             assert json.loads(rollback_post)["id"] == post_id
             _, rollback_replay = request("/feed/posts", 201, "POST", publication, idem)
             assert rollback_replay == result and sql("USE j6;" + count_query).strip() == "1"
+            _, rollback_notice = request(read_path, 200, "POST", b"", read_headers)
+            assert rollback_notice == marked
+            assert sql("SELECT is_read FROM j6.notifications WHERE id='notice-other'").strip() == "0"
             request("/auth/login", 200, "POST",
                     json.dumps({"email": account, "password": password}).encode(), auth_headers)
             issued = next(cookie.value for cookie in jar if cookie.name == "enois_session")
@@ -541,7 +633,8 @@ def main():
             count = counts.splitlines()[1].strip()
         assert count == "1", "publication produced more than one outbox event"
         owner = "native MariaDB" if args.native_mariadb else "Java/H2"
-        print(f"J6 browser acceptance with {owner} passed: signup, sessions, publication, spare takeover and replay")
+        feed_checked = ", feed listing" if not args.native_mariadb else ""
+        print(f"Browser acceptance with {owner} passed: signup, sessions, notifications{feed_checked}, publication and spare takeover")
     finally:
         if proxy is not None:
             proxy.shutdown()

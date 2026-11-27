@@ -1,0 +1,89 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import internal.data_access.DataCodec
+import internal.data_access.EnoisNotificationCodec
+import internal.data_access.EnoisPosts
+import internal.data_access.EnoisSessionCodec
+import internal.state.EnoisNotificationStore
+import internal.state.EnoisPostStore
+import internal.state.EnoisSessionStore
+import internal.state.StateStore
+import java.lang.System
+
+class EnoisNotifications {
+    private EnoisPosts posts
+
+    public constructor(EnoisPosts posts) { this.posts = posts }
+
+    public Byte[] handle(StateStore state, EnoisSessionStore sessions, HttpRequest request, String path) {
+        var now = System.currentTimeMillis()
+        var session = resolveEnoisSession(sessions, request, now)
+        if (!session.found() || session.id().isEmpty()) {
+            return EnoisSessionCodec.error(401, "UNAUTHENTICATED", "Sessao invalida ou expirada.")
+        }
+        if (!verifiedEnoisIdentity(session)) {
+            return EnoisSessionCodec.error(403, "EMAIL_NOT_VERIFIED", "Confirme sua identidade para consultar notificacoes.")
+        }
+        var store = EnoisNotificationStore.from(state)
+        var prefix = "/internal/data/v1/notifications"
+        if (path == prefix || path == prefix + "/unread-summary") {
+            if (request.getMethod() != "GET") { return this.method() }
+            var summary = path != prefix
+            var query = EnoisNotificationCodec.query(request, summary)
+            if (query.error() == "INVALID_CONTEXT") {
+                return EnoisSessionCodec.error(400, query.error(), "Contexto invalido: use SOCIAL ou PROFESSIONAL.")
+            }
+            if (query.error() == "INVALID_CURSOR") {
+                return EnoisSessionCodec.error(400, query.error(), "Cursor invalido.")
+            }
+            if (!query.error().isEmpty()) {
+                return EnoisSessionCodec.error(400, "BAD_REQUEST", "Parametro de consulta invalido.")
+            }
+            if (summary) { return EnoisSessionCodec.commandResponse(200, store.summary(session.id(), query.context(), now)) }
+            return EnoisSessionCodec.commandResponse(200, store.page(session.id(), query))
+        }
+        var id = ""
+        if (path != prefix + "/read-all") {
+            var suffix = path.substring(prefix.length)
+            if (!suffix.matches("/[A-Za-z0-9_.-]{1,255}/read")) { return this.notFound() }
+            id = suffix.substring(1, suffix.length - "/read".length)
+        }
+        if (request.getMethod() != "POST") { return this.method() }
+        if (this.posts.panic(EnoisPostStore.from(state))) {
+            return EnoisSessionCodec.error(429, "PANIC_MODE", "Escritas temporariamente bloqueadas pelo modo panico.")
+        }
+        return this.mark(store, session.id(), id, request, now)
+    }
+
+    private Byte[] mark(EnoisNotificationStore store, String user, String id, HttpRequest request, Long now) {
+        var key = DataCodec.header(request, "Idempotency-Key").trim()
+        if (key.isEmpty() || key.length > 255) {
+            return EnoisSessionCodec.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key obrigatoria.")
+        }
+        var hash = EnoisNotificationCodec.commandHash(user, id)
+        var prior = store.prior(user, id, key)
+        if (prior != null) {
+            if (prior.hash() != hash) {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_PAYLOAD_CONFLICT", "Idempotency-Key reutilizada com payload diferente.")
+            }
+            if (prior.status() == "PROCESSING") {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_IN_PROGRESS", "Comando ainda em processamento.")
+            }
+            if (prior.status() == "FAILED") {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_FAILED", "Comando anterior falhou.")
+            }
+            return EnoisSessionCodec.commandResponse(prior.code(), prior.body())
+        }
+        var response = EnoisNotificationCodec.readResponse(user, id)
+        var status = store.mark(user, id, key, hash, response, now)
+        if (status == 404) { return this.notFound() }
+        if (status == 403) {
+            return EnoisSessionCodec.error(403, "FORBIDDEN", "Esta notificacao nao pertence a voce.")
+        }
+        return EnoisSessionCodec.commandResponse(200, response)
+    }
+
+    private Byte[] notFound() { return EnoisSessionCodec.error(404, "NOTIFICATION_NOT_FOUND", "Notificacao nao encontrada.") }
+    private Byte[] method() { return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.") }
+}
