@@ -100,6 +100,11 @@ update extends it with signup, challenge issuance, and email confirmation and
 resend. Native `enois-data` needs those same operations before a cutover with
 signup enabled.
 
+The platform can delegate bounded PNG thumbnails to trusted media processors.
+The application media cutover also requires its user-owned upload and
+moderation rules, storage catalog, and private serving path.
+[Thumbnail task contract](../applications.md#bounded-png-thumbnails)
+
 ## Detailed inventory required by J0
 
 The initial source review found the important boundaries but does not cover all

@@ -53,7 +53,7 @@ public final class DataProbe {
         require(call(handler,SECRET,"POST","/jobs/image-job?kind=media.invert.v1&input=image",new byte[0]).getStatus()==201,"media intent");
         var m=TaskAttempt.parseFrom(call(handler,media,"POST","/tasks/claim",DataCodec.claimRequest(1)).getBody()).getJob();
         require(m.getId().equals("image-job"),"specialized placement");
-        require(call(handler,media,"POST","/tasks/result",DataCodec.result(m.getId(),m.getAttemptId(),FixtureTransforms.run(m.getKind(),m.getInput().toByteArray()))).getStatus()==200,"media verified commit");
+        require(call(handler,media,"POST","/tasks/result",DataCodec.result(m.getId(),m.getAttemptId(),TaskTransforms.run(m.getKind(),m.getInput().toByteArray()))).getStatus()==200,"media verified commit");
         var range=HttpRequest.newBuilder().setMethod("GET").setPath("/v1/apps/demo/media/published/image-job")
             .addHeaders(Header.newBuilder().setName("Authorization").setValue("Bearer "+SECRET)).addHeaders(Header.newBuilder().setName("Range").setValue("bytes=11-12")).build();
         var partial=HttpResponse.parseFrom(handler.handle(range.toByteArray()));

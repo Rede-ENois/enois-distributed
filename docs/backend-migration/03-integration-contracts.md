@@ -240,15 +240,12 @@ scoped object references and slot/resource budget. Workers claim/renew through
 the trusted task API; results are candidates until format, ownership, digest and
 semantic checks pass. Digests prove byte identity, not correct processing.
 
-A useful first candidate is a bounded trusted media sanitization/transcode task
-around existing
-[MediaFfmpegRunner](../../../enois-backend/src/main/java/com/socialcoisa/rede/media/application/MediaFfmpegRunner.java)
-behavior. Selection still requires a measured
-benefit, supported MIME/recipe contract and tests preserving current moderation
-and metadata rules. M3's `media.invert.v1` fixture is not a production transcode
-implementation. `DeploymentController` currently allowlists only that task and
-`text.uppercase.v1`; a new capability must be admitted, scoped, dispatched and
-validated end to end, not just declared in a worker handler. Private/unpublished content stays on trusted executors.
+The first bundled application capability is `media.thumbnail.png.v1`. A
+trusted `media-processor` receives the quarantined source in a leased attempt.
+The data node independently validates the thumbnail before publishing it and
+withdraws the result when the source revision changes. The application still
+needs to connect its user-owned uploads, moderation, and media catalog to this
+capability. [Thumbnail task contract](../applications.md#bounded-png-thumbnails)
 
 Keep existing storage object IDs, versions, retention/tombstones, measured size
 and SHA-256, placement states and source bytes recoverable. Move the legacy

@@ -236,7 +236,12 @@ class DeploymentController {
         for (var i = 0; i < g.getVersionsCount(); i++) { AppCodec.validate("version", g.getVersions(i)) }
         for (var i = 0; i < g.getCapabilitiesCount(); i++) {
             var kind = g.getCapabilities(i)
-            if (kind != "text.uppercase.v1" && kind != "media.invert.v1") { throw "PLATFORM_INPUT: unsupported bundled task capability" }
+            if (kind != "text.uppercase.v1" && kind != "media.invert.v1" && kind != "media.thumbnail.png.v1") {
+                throw "PLATFORM_INPUT: unsupported bundled task capability"
+            }
+            if (kind == "media.thumbnail.png.v1" && (!g.getTrusted() || !PlatformCodec.role(g, "media-processor"))) {
+                throw "PLATFORM_DENIED: PNG thumbnails require a trusted media processor"
+            }
         }
     }
 

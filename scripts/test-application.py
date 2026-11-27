@@ -9,11 +9,13 @@ from pathlib import Path
 import secrets
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 root = Path(__file__).resolve().parents[1]
 runtime = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "target/enois"
@@ -176,6 +178,17 @@ def start_worker(node, delay="0", mode="example", backend=""):
                  WORKER_BACKEND_ENDPOINT=backend, WORKER_TASK_DELAY_MS=delay)
 
 
+def png_fixture(width, height, color):
+    def chunk(kind, payload):
+        value = kind + payload
+        return struct.pack(">I", len(payload)) + value + struct.pack(">I", zlib.crc32(value))
+
+    pixels = (b"\0" + bytes(color) * width) * height
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"tEXt", b"Fixture\0private-metadata")
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
 try:
     start("etcd", [etcd_binary(), "--name", "test", "--data-dir", str(logs / "etcd"),
                    "--listen-client-urls", f"http://127.0.0.1:{etcd_port}",
@@ -186,7 +199,7 @@ try:
     start("gateway", "enois-gateway", GATEWAY_KEY_FILE=str(key), GATEWAY_HTTP_HOST="127.0.0.1",
           GATEWAY_HTTP_PORT=str(gateway_port), GATEWAY_TUNNEL_PORT=str(tunnel_port))
     data_env = dict(DATA_OPERATOR_TOKEN_FILE=str(write_key), DATA_KEY_FILE=str(data_key), DATA_DIR=str(logs / "database"),
-                    DATA_PORT=str(data_port), DATA_APP_ID="demo", DATA_MAX_JOBS="12")
+                    DATA_PORT=str(data_port), DATA_APP_ID="demo", DATA_MAX_JOBS="13")
     start("data", "enois-data", **data_env)
     start("cp", "enois-cp", **cp_env)
     eventually(lambda: ctl("nodes").returncode == 0, "CP ready")
@@ -197,7 +210,10 @@ try:
     for node in ("worker-a", "worker-b", "worker-c"):
         ctl("grant", node, "backend-replica", "trusted", "1", "none", "demo", "1.0.0,9.9.9")
         start_worker(node)
-    ctl("grant", "helper", "worker,media-processor", "trusted", "2", "text.uppercase.v1,media.invert.v1")
+    png_kind = "media.thumbnail.png.v1"
+    assert "RPC failed: 7" in ctl("grant", "wrong-role", "worker", "trusted", "1", png_kind, success=False).stdout
+    assert "RPC failed: 7" in ctl("grant", "untrusted", "media-processor", "community", "1", png_kind, success=False).stdout
+    ctl("grant", "helper", "worker,media-processor", "trusted", "2", f"text.uppercase.v1,media.invert.v1,{png_kind}")
     start_worker("helper", "2500")
     eventually(lambda: all(f'node_id: "{node}"' in ctl("nodes").stdout for node in ("worker-a", "worker-b", "worker-c", "helper")), "four agents joined")
     ctl("deploy", "demo", "9.9.9", "worker-a,worker-b,worker-c", "2", "data-01")
@@ -247,6 +263,42 @@ try:
     assert data("/media/published/image-job", headers={"Range": "bytes=11-12"})[2] == bytes([255, 213])
     assert data("/media/published/image-job", headers={"Range": "bytes=999-"})[0] == 416
     print("M3: atomic handoff, deduplication, lease renewal, interrupted attempt recovery, media quarantine/publication/ranges passed", flush=True)
+
+    stop("helper", abrupt=True)
+    png = png_fixture(128, 64, (200, 40, 20, 255))
+    png_auth = auth | {"Content-Type": "image/png"}
+    quarantine = "/apps/demo/media/quarantine/thumbnail-source"
+    submit_thumbnail = f"/apps/demo/jobs/thumbnail?kind={png_kind}&input=thumbnail-source"
+    thumb = "/media/published/thumbnail"
+    assert request(quarantine, "PUT", png[:-1], png_auth)[0] == 400
+    assert request(quarantine, "PUT", png_fixture(1025, 1, (0, 0, 0, 0)), png_auth)[0] == 400
+    assert request("/apps/demo/records/thumbnail-source", "PUT", png, auth)[0] == 200
+    assert request(submit_thumbnail, "POST", b"", auth)[0] == 400
+    assert request("/apps/demo/records/thumbnail-source", "DELETE", headers=auth)[0] == 204
+    assert request(quarantine, "PUT", png, png_auth)[0] == 201
+    assert request("/apps/demo/records/thumbnail-source")[0] == 404
+    assert request(submit_thumbnail, "POST", b"", auth)[0] == 201
+    assert request(submit_thumbnail, "POST", b"", auth)[0] == 200
+    assert data(thumb)[0] == 404
+    reads(value, expected)
+    start_worker("helper", "3000")
+    eventually(lambda: job_status("thumbnail", "RUNNING"), "PNG thumbnail is claimed")
+    stop("helper", abrupt=True)
+    assert data(thumb)[0] == 404
+    reads(value, expected)
+    start_worker("helper")
+    finished = eventually(lambda: job_status("thumbnail", "SUCCEEDED"), "PNG thumbnail recovers after helper loss")
+    assert "attempts: 2" in finished and "input: " not in finished and "result: " not in finished
+    status, headers, thumbnail = data(thumb)
+    assert status == 200 and headers["content-type"] == "image/png"
+    assert thumbnail.startswith(b"\x89PNG\r\n\x1a\n") and struct.unpack(">II", thumbnail[16:24]) == (96, 48)
+    assert b"private-metadata" not in thumbnail
+    assert data(thumb, headers={"Range": "bytes=0-7"})[2] == thumbnail[:8]
+    assert request(quarantine, "PUT", png_fixture(32, 24, (0, 0, 0, 255)), png_auth)[0] == 201
+    assert data(thumb)[0] == 404
+    assert request(submit_thumbnail, "POST", b"", auth)[0] == 409
+    print("J7: private PNG thumbnail resize, helper recovery and revision fencing passed", flush=True)
+
     stop("data", abrupt=True)
     eventually(lambda: request("/apps/demo/healthz")[0] != 200, "dependency outage withdraws readiness")
     start("data", "enois-data", **data_env)

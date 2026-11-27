@@ -3,7 +3,7 @@ package internal.data_access
 import internal.data_access.DataDecision
 import internal.data_access.DataCodec
 import internal.data_access.DataEditor
-import internal.data_access.FixtureTransforms
+import internal.data_access.TaskTransforms
 import internal.runtime.Artifacts
 import runtime.protocol.DataState
 import runtime.protocol.AccessLease
@@ -32,8 +32,13 @@ class JobEngine {
     private Bool supports(AccessLease actor, String kind) {
         if (actor.getAudience() != "tasks" || !actor.getTrusted() || !DataCodec.capability(actor, kind)) { return false }
         if (kind == "text.uppercase.v1") { return DataCodec.role(actor, "worker") }
-        if (kind == "media.invert.v1") { return DataCodec.role(actor, "media-processor") }
+        if (this.mediaType(kind) != "") { return DataCodec.role(actor, "media-processor") }
         return false
+    }
+    private String mediaType(String kind) {
+        if (kind == "media.invert.v1") { return "image/x-portable-graymap" }
+        if (kind == "media.thumbnail.png.v1") { return "image/png" }
+        return ""
     }
     private Long expiry(AccessLease actor, Job job) {
         var expiry = System.currentTimeMillis() + this.leaseMs
@@ -55,14 +60,15 @@ class JobEngine {
             var id = route.substring(7)
             if (!DataCodec.key(id) || body.length > 65536) { throw "DATA_INPUT: invalid post ID/size" }
             var kind = DataCodec.query(request, "task", "text.uppercase.v1")
+            if (kind == "media.thumbnail.png.v1") { throw "DATA_INPUT: PNG jobs require quarantined media" }
             var hash = DataCodec.hash(kind + ":" + id) + Artifacts.sha256(body)
             var prior = DataCodec.job(state, id)
             if (prior.getId().length > 0) {
                 if (prior.getRequestHash() != hash) { throw "DATA_CONFLICT: operation ID reused with different input" }
                 return DataDecision(200, DataCodec.reply(200, prior.toByteArray(), "application/x-protobuf"), false)
             }
-            if (!FixtureTransforms.supported(kind) || state.getJobsCount() >= this.maxJobs || state.getRecordsCount() >= 256) { throw "DATA_CAPACITY: job/record capacity or task kind unavailable" }
-            FixtureTransforms.run(kind, body)
+            if (!TaskTransforms.supported(kind) || state.getJobsCount() >= this.maxJobs || state.getRecordsCount() >= 256) { throw "DATA_CAPACITY: job/record capacity or task kind unavailable" }
+            TaskTransforms.run(kind, body)
             var version = state.getRecordSequence() + 1L
             edit.record(DataCodec.record(id, body, version))
             var job = DataCodec.queued(id, kind, id, version, body, this.app, hash, System.currentTimeMillis() + 60000L)
@@ -82,38 +88,55 @@ class JobEngine {
                 if (job.getStatusValue() == 3) { throw "DATA_CONFLICT: completed job cannot be cancelled" }
                 var cancelled = DataCodec.status(job, 5, "cancelled")
                 edit.job(cancelled)
-                return DataDecision(200, DataCodec.reply(200, cancelled.toByteArray(), "application/x-protobuf"), true)
+                return DataDecision(200, DataCodec.reply(200, DataCodec.jobBytes(cancelled), "application/x-protobuf"), true)
             }
             if (method == "GET") {
                 if (job.getId().length == 0) { return DataDecision(404, DataCodec.text(404, "job not found"), false) }
-                return DataDecision(200, DataCodec.reply(200, job.toByteArray(), "application/x-protobuf"), false)
+                return DataDecision(200, DataCodec.reply(200, DataCodec.jobBytes(job), "application/x-protobuf"), false)
             }
             if (method == "POST" && !cancel) {
                 this.writer(actor, write)
                 var kind = DataCodec.query(request, "kind", "text.uppercase.v1")
                 var key = DataCodec.query(request, "input", "")
+                if (!DataCodec.key(key) || !TaskTransforms.supported(kind)) { throw "DATA_INPUT: existing input and task version required" }
+                if (kind == "media.thumbnail.png.v1") { key = "quarantine/" + key }
                 var input = DataCodec.record(state, key)
-                if (!DataCodec.key(key) || input.getVersion() == 0L || !FixtureTransforms.supported(kind)) { throw "DATA_INPUT: existing input and task version required" }
-                FixtureTransforms.run(kind, input.getValue().toByteArray())
+                if (input.getVersion() == 0L) { throw "DATA_INPUT: existing input and task version required" }
+                if (kind != "media.thumbnail.png.v1") { TaskTransforms.run(kind, input.getValue().toByteArray()) }
                 var hash = kind + ":" + key + ":" + input.getVersion()
                 if (job.getId().length > 0) {
                     if (job.getRequestHash() != hash) { throw "DATA_CONFLICT: operation ID reused" }
-                    return DataDecision(200, DataCodec.reply(200, job.toByteArray(), "application/x-protobuf"), false)
+                    return DataDecision(200, DataCodec.reply(200, DataCodec.jobBytes(job), "application/x-protobuf"), false)
                 }
                 if (state.getJobsCount() >= this.maxJobs) { throw "DATA_CAPACITY: durable job retention bound reached" }
                 var created = DataCodec.queued(id, kind, key, input.getVersion(), input.getValue().toByteArray(), this.app, hash, System.currentTimeMillis() + 60000L)
                 edit.job(created)
-                return DataDecision(201, DataCodec.reply(201, created.toByteArray(), "application/x-protobuf"), true)
+                return DataDecision(201, DataCodec.reply(201, DataCodec.jobBytes(created), "application/x-protobuf"), true)
             }
         }
         if (route.startsWith("/media/quarantine/") && method == "PUT") {
             this.writer(actor, write)
             var key = route.substring(18)
             if (!DataCodec.key(key) || state.getObjectsCount() >= 512 || state.getRecordsCount() >= 256) { throw "DATA_CAPACITY: invalid media key or object capacity reached" }
-            FixtureTransforms.run("media.invert.v1", body)
+            var objectKey = "quarantine/" + key
+            var type = this.mediaType("media.invert.v1")
+            if (DataCodec.header(request, "Content-Type") == "image/png") {
+                TaskTransforms.validatePng(body)
+                var replaced = DataCodec.object(state, objectKey)
+                if (replaced.getInputVersion() > 0L && DataCodec.record(state, key).getVersion() == replaced.getInputVersion()) {
+                    edit.remove(key)
+                }
+                key = objectKey
+                type = "image/png"
+            } else {
+                TaskTransforms.run("media.invert.v1", body)
+                if (DataCodec.record(state, objectKey).getVersion() > 0L) {
+                    edit.remove(objectKey)
+                }
+            }
             var version = state.getRecordSequence() + 1L
             edit.record(DataCodec.record(key, body, version))
-            edit.object(DataCodec.object(this.app, "quarantine/" + key, body, "", version, false))
+            edit.object(DataCodec.object(this.app, objectKey, body, type, "", version, false))
             return DataDecision(201, DataCodec.text(201, "quarantined"), true)
         }
         if (route.startsWith("/media/published/") && (method == "GET" || method == "HEAD")) {
@@ -174,7 +197,7 @@ class JobEngine {
             throw "DATA_CONFLICT: stale or wrong task attempt"
         }
         if (route == "/tasks/result" && job.getStatusValue() == 3 && job.getResultHash() == Artifacts.sha256(output)) {
-            return DataDecision(200, DataCodec.reply(200, job.toByteArray(), "application/x-protobuf"), false)
+            return DataDecision(200, DataCodec.reply(200, DataCodec.jobBytes(job), "application/x-protobuf"), false)
         }
         if (job.getStatusValue() != 2 || job.getLeaseExpiresUnixMs() <= System.currentTimeMillis() || job.getDeadlineUnixMs() <= System.currentTimeMillis()) { throw "DATA_CONFLICT: task lease expired or replaced" }
         if (DataCodec.record(state, job.getInputKey()).getVersion() != job.getInputVersion()) {
@@ -187,11 +210,12 @@ class JobEngine {
             return DataDecision(200, DataCodec.reply(200, DataCodec.attemptBytes(renewed), "application/x-protobuf"), true)
         }
         if (output.length > 65536) { throw "DATA_INPUT: candidate exceeds 64 KiB" }
-        if (job.getKind() == "media.invert.v1") {
-            if (state.getObjectsCount() >= 512) { throw "DATA_CAPACITY: media retention capacity reached" }
-            edit.object(DataCodec.object(this.app, "candidate/" + id + "/" + attempt, output, id, job.getInputVersion(), false))
+        var mediaType = this.mediaType(job.getKind())
+        if (mediaType != "") {
+            if (state.getObjectsCount() > 510) { throw "DATA_CAPACITY: media retention capacity reached" }
+            edit.object(DataCodec.object(this.app, "candidate/" + id + "/" + attempt, output, mediaType, id, job.getInputVersion(), false))
         }
-        if (!FixtureTransforms.valid(job.getKind(), job.getInput().toByteArray(), output)) {
+        if (!TaskTransforms.valid(job.getKind(), job.getInput().toByteArray(), output)) {
             var status = 1
             if (job.getAttempts() >= this.maxAttempts) { status = 4 }
             edit.job(DataCodec.status(job, status, "candidate rejected"))
@@ -199,7 +223,7 @@ class JobEngine {
         }
         var completed = DataCodec.finished(job, output)
         edit.job(completed)
-        if (job.getKind() == "media.invert.v1") { edit.object(DataCodec.object(this.app, "published/" + id, output, id, job.getInputVersion(), true)) }
-        return DataDecision(200, DataCodec.reply(200, completed.toByteArray(), "application/x-protobuf"), true)
+        if (mediaType != "") { edit.object(DataCodec.object(this.app, "published/" + id, output, mediaType, id, job.getInputVersion(), true)) }
+        return DataDecision(200, DataCodec.reply(200, DataCodec.jobBytes(completed), "application/x-protobuf"), true)
     }
 }

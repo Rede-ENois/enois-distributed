@@ -3,7 +3,7 @@ import internal.runtime.Artifacts
 import internal.data_access.ExecutionContext
 import internal.data_access.DataClient
 import internal.data_access.DataCodec
-import internal.data_access.FixtureTransforms
+import internal.data_access.TaskTransforms
 import java.lang.Runnable
 import java.lang.System
 import java.util.concurrent.CountDownLatch
@@ -46,7 +46,7 @@ class TaskSlot implements Runnable {
                                 }
                             }
                             if (valid && !this.closed.get()) {
-                                var output = FixtureTransforms.run(job.getKind(), job.getInput().toByteArray())
+                                var output = TaskTransforms.run(job.getKind(), job.getInput().toByteArray())
                                 assignment = this.context.assignment()
                                 client.call(assignment.getDataEndpoint(), lease.getAppId(), assignment.getTaskToken(), "POST", "/tasks/result", DataCodec.result(job.getId(), job.getAttemptId(), output))
                             }
