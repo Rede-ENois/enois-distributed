@@ -26,10 +26,13 @@ the semantics required for future integration.
   listener. Cloudflare serves browser HTTPS. The allowlist currently
   serves login, second-factor verification, refresh, logout, session lookup,
   registration, email confirmation and resend, post readback, and publication
-  under `/api` and the corresponding v1 aliases. Registration also exposes
+  under `/api` and the corresponding v1 aliases. It also admits feed and
+  notification reads and the two notification acknowledgement commands.
+  Registration also exposes
   `GET /auth/config` and `GET /auth/signup-challenge`. These routes carry
-  session and CORS headers. Browser-cookie writes require CSRF, and signup
-  and publication preserve the idempotency key. The generic `/apps` path
+  session and CORS headers. Browser-cookie writes require CSRF. Signup,
+  publication and notification acknowledgements preserve the idempotency key.
+  The generic `/apps` path
   reserves the `enois-backend` ID for the frontend API routes.
 - The data component uses the existing CP access lease wire format and
   verifies its HMAC with the trusted data key. API v1 currently supports
@@ -40,8 +43,9 @@ the semantics required for future integration.
 - In the development Java compatibility deployment, the replica forwards
   signup and email verification to the same private Data Access API as login.
   The data owner applies the existing signup guards and sends mail over SMTP.
-  The native data cutover needs equivalent registration and verification
-  operations before it can own the same public routes.
+  Native Data Access implements the same registration and verification
+  operations. Both owners support notification reads and acknowledgements.
+  The Java compatibility owner also serves the existing ranked feed query.
 - For session writes and signup reads, the gateway discards inbound `X-Enois-*`
   headers and supplies the TCP peer address. The assigned worker authenticates
   that address to Java using the current data grant and the pinned HTTPS listener.

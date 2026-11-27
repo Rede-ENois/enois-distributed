@@ -278,6 +278,15 @@ reads on `posts`, `post_tags`, `post_media`, `post_reposts`, `reactions`,
 `user_blocks`, `user_mutes`, `parental_links` and `system_flags`. It needs
 inserts on `posts`, `post_tags` and `outbox_events` for this slice.
 
+Native notifications use `GET /internal/data/v1/notifications`,
+`GET /internal/data/v1/notifications/unread-summary`,
+`POST /internal/data/v1/notifications/{id}/read` and
+`POST /internal/data/v1/notifications/read-all`. The data owner resolves the
+recipient from the session. Reads apply context, blocking and mute rules and
+paginate by timestamp and ID. Acknowledgements commit with their idempotency
+receipt. This slice also needs reads on `corporate_profiles`, `communities`,
+`groups`, `events` and `event_attendees`, and updates on `notifications`.
+
 `DATA_ENOIS_J6_PREVIEW_ENABLED=true` enables the protected browser readiness
 probe for a migrated MariaDB schema. Use this for the isolated J6 browser
 rehearsal. The browser and failover evidence, the remaining post formats and

@@ -247,6 +247,8 @@ public final class EnoisSessionCodec {
         return json(status, body).build().toByteArray();
     }
 
+    public static String jsonBody(Object body) { return JSON.toJson(body); }
+
     private static HttpResponse.Builder json(int status, String body) {
         return HttpResponse.newBuilder().setStatus(status).setBody(ByteString.copyFromUtf8(body))
                 .addHeaders(header("Content-Type", "application/json"))

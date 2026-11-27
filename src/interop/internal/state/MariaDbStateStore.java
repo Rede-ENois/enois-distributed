@@ -23,6 +23,7 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     private final EnoisEmailVerificationStore emailVerification;
     private final EnoisSignupStore signup;
     private final EnoisPostStore posts;
+    private final EnoisNotificationStore notifications;
     private final String app;
     private boolean closed;
 
@@ -54,6 +55,7 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
         this.emailVerification = new EnoisEmailVerificationStore(connection, factors, login);
         this.signup = new EnoisSignupStore(connection);
         this.posts = new EnoisPostStore(connection);
+        this.notifications = new EnoisNotificationStore(connection);
         boolean ready = false;
         try (var statement = connection.prepareStatement("SELECT GET_LOCK(" + LOCK_NAME + ", 0)")) {
             statement.setString(1, app);
@@ -294,6 +296,11 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     synchronized EnoisPostStore posts() {
         requireOpen();
         return posts;
+    }
+
+    synchronized EnoisNotificationStore notifications() {
+        requireOpen();
+        return notifications;
     }
 
     @Override

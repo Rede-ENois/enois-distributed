@@ -29,10 +29,11 @@ public final class EnoisPostStore {
                   'blocked_ips', 'two_factor_challenges', 'user_two_factor_secrets', 'two_factor_backup_codes',
                   'known_devices', 'pending_signups', 'password_reset_tokens', 'email_verification_tokens',
                   'signup_challenge_nonces', 'posts', 'post_tags', 'post_media', 'post_reposts', 'reactions',
-                  'user_blocks', 'user_mutes', 'parental_links', 'system_flags', 'outbox_events', 'notifications'
+                  'user_blocks', 'user_mutes', 'parental_links', 'system_flags', 'outbox_events', 'notifications',
+                  'corporate_profiles', 'communities', 'groups', 'events', 'event_attendees'
                 )
                 """); var row = lookup.executeQuery()) {
-            return row.next() && row.getInt(1) == 25;
+            return row.next() && row.getInt(1) == 30;
         } catch (SQLException failure) { throw unavailable(); }
     }
 
