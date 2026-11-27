@@ -27,9 +27,9 @@ browser running the real frontend remain staging acceptance checks.
 
 `scripts/test-native-mariadb.py` starts a disposable MariaDB instance and the
 packaged native `enois-data`. Both connections use verified TLS. The fixture
-creates the columns used by version 1 account session lookup, refresh and logout, runs
-the HTTP contract with scoped replica grants, and restores a single-transaction
-SQL dump to a second disposable schema.
+creates the columns used by version 1 account sessions and second-factor
+verification, runs the HTTP contract with scoped replica grants, and restores
+a single-transaction SQL dump to a second disposable schema.
 
 ```sh
 python3 scripts/test-native-mariadb.py --runtime target/enois
@@ -41,6 +41,10 @@ compatibility. It also verifies the Java logout replay row, the rollback of
 revocation when an insert fails and the recovery of rotated sessions, logout
 replay and workload fencing after restore. A queued PNG thumbnail intent also
 survives restore with its source still quarantined.
+The second-factor rehearsal covers encrypted TOTP, email codes, one-time
+recovery codes, the persistent attempt limit, IP blocks, account sanctions,
+concurrent completion across replica grants and rollback of factor consumption
+when a new session fails to insert.
 It requires `mariadb-install-db`, `mariadbd`, `mariadb`, `mariadb-dump` and
 `openssl` on the local test machine.
 

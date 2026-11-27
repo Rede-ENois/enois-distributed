@@ -213,18 +213,28 @@ Networked access in MariaDB mode requires native HTTPS. Configure
 the service certificate or CA and continue to present their scoped grants.
 
 With `DATA_APP_ID=enois-backend`, native Data Access accepts version 1 session
-lookup, refresh and logout through `/internal/data/v1` with a current trusted
+lookup, refresh, logout and second-factor verification with a current trusted
 replica grant. `POST /internal/data/v1/browser/refresh` revokes the old pair
 and inserts the new pair in one transaction. The database receives token
-hashes, and the browser receives the
-new tokens in Secure, HttpOnly cookies. The access and refresh lifetimes use
+hashes, and the browser receives tokens in Secure, HttpOnly cookies. The
+access and refresh lifetimes use
 `AUTH_ACCESS_TOKEN_TTL_MINUTES` (60) and `AUTH_REFRESH_TOKEN_TTL_DAYS` (30).
 Logout commits revocation and its replay record on the same MariaDB connection.
-That profile additionally needs read access to `auth_sessions`, `users`,
-`user_credentials`, `user_sanctions`, and `idempotency_keys`, insert and update
-access to `auth_sessions`, and insert access to `idempotency_keys`. The browser
-readiness route stays unavailable while the remaining J6 operations are being
-ported.
+
+`POST /internal/data/v1/browser/verify` accepts the existing email code,
+TOTP and recovery code formats. It records each attempt before validation
+and commits successful challenge consumption, factor replay protection and
+session issuance together. The native data service reads the existing TOTP
+encryption key from `DATA_ENOIS_ENCRYPTION_KEY_FILE` (mode `0600`, 32 bytes
+encoded in base64). Reuse the key that encrypted the current account secrets.
+
+The database account needs reads on `auth_sessions`, `users`,
+`user_credentials`, `user_sanctions`, `idempotency_keys`, `blocked_ips`,
+`two_factor_challenges`, `user_two_factor_secrets`, `two_factor_backup_codes`
+and `known_devices`. It needs inserts and updates on `auth_sessions`,
+updates on the three second-factor tables, and inserts on `idempotency_keys`,
+`known_devices` and `notifications`. The browser readiness route stays
+unavailable while the remaining J6 operations are being ported.
 [J7 delivery plan](../backend-migration/04-delivery-plan.md#j7-data-ownership-and-cutover)
 
 ## Refinements to the original image

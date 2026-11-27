@@ -4,6 +4,7 @@ import internal.data_access.DataCodec
 import internal.data_access.DataEditor
 import internal.data_access.DataDecision
 import internal.data_access.EnoisSessionCodec
+import internal.data_access.EnoisSecondFactor
 import internal.data_access.JobEngine
 import internal.application.LeaseSigner
 import internal.security.Tokens
@@ -28,6 +29,7 @@ class DataPlane implements DataHttpHandler {
     private Long refreshTtlMillis
     private Long refreshWindowStart
     private Int refreshRequests
+    private EnoisSecondFactor secondFactor
     public constructor(StateStore store, String keyFile, String operator, String app, Long leaseMs, Int maxJobs) {
         if (!DataCodec.key(app) || operator.length < 32 || operator.length > 1024 || leaseMs < 500L || leaseMs > 30000L || maxJobs < 1 || maxJobs > 128) { throw "DATA_INPUT: invalid data service settings" }
         this.store = store
@@ -40,6 +42,11 @@ class DataPlane implements DataHttpHandler {
         this.refreshTtlMillis = (Environment.number("AUTH_REFRESH_TOKEN_TTL_DAYS", 30, 1, 365) as Long) * 86400000L
         this.refreshWindowStart = System.nanoTime()
         this.refreshRequests = 0
+        var factorKey = ""
+        if (app == "enois-backend" && EnoisSessionStore.supports(store)) {
+            factorKey = Environment.text("DATA_ENOIS_ENCRYPTION_KEY_FILE", "")
+        }
+        this.secondFactor = EnoisSecondFactor(factorKey, this.accessTtlMillis, this.refreshTtlMillis)
         DataCodec.state(this.store.read().value())
     }
     public Byte[] handle(Byte[] bytes) {
@@ -53,7 +60,7 @@ class DataPlane implements DataHttpHandler {
             var prefix = "/v1/apps/" + this.app
             accountRequest = this.app == "enois-backend" && EnoisSessionStore.supports(this.store)
                 && (path == "/internal/data/v1/session" || path == "/internal/data/v1/browser/logout"
-                    || path == "/internal/data/v1/browser/refresh")
+                    || path == "/internal/data/v1/browser/refresh" || path == "/internal/data/v1/browser/verify")
             if (!accountRequest && !path.startsWith(prefix + "/")) { return DataCodec.text(404, "unknown application") }
             var authorization = DataCodec.header(request, "Authorization")
             if (!authorization.startsWith("Bearer ")) { throw "DATA_AUTH: workload or operator credential required" }
@@ -64,7 +71,7 @@ class DataPlane implements DataHttpHandler {
                 actor = this.signer.verifyAccess(credential)
                 if (actor.getAppId() != this.app) { throw "DATA_DENIED: wrong application grant" }
             }
-            if (accountRequest && (operator || actor.getAudience() != "data" || actor.getDraining()
+            if (accountRequest && (operator || actor.getAudience() != "data" || !actor.getTrusted() || actor.getDraining()
                 || !DataCodec.role(actor, "backend-replica"))) {
                 throw "DATA_AUTH: backend data grant required"
             }
@@ -92,6 +99,7 @@ class DataPlane implements DataHttpHandler {
                     var sessions = EnoisSessionStore.from(this.store)
                     if (path == "/internal/data/v1/session") { return this.enoisSessionLookup(sessions, request) }
                     if (path == "/internal/data/v1/browser/refresh") { return this.enoisRefresh(sessions, request) }
+                    if (path == "/internal/data/v1/browser/verify") { return this.secondFactor.verify(sessions.secondFactor(), request) }
                     return this.enoisLogout(sessions, request)
                 }
                 var result = this.records(route, request, actor, state, edit, write)
@@ -177,7 +185,7 @@ class DataPlane implements DataHttpHandler {
             this.refreshWindowStart = System.nanoTime()
             this.refreshRequests = 0
         }
-        if (this.refreshRequests >= 120) { return EnoisSessionCodec.refreshRateLimited() }
+        if (this.refreshRequests >= 120) { return EnoisSessionCodec.rateLimited() }
         this.refreshRequests = this.refreshRequests + 1
         var credential = input.token()
         if (credential.isEmpty()) {
@@ -206,7 +214,7 @@ class DataPlane implements DataHttpHandler {
         if (!sessions.rotateEnoisRefresh(stored, row, DataCodec.hash(access), DataCodec.hash(refresh), now, expiry, refreshExpiry)) {
             return this.invalidEnoisRefresh()
         }
-        return EnoisSessionCodec.refreshResponse(row, twoFactor, access, refresh, now, expiry, refreshExpiry)
+        return EnoisSessionCodec.sessionResponse(row, twoFactor, access, refresh, now, expiry, refreshExpiry)
     }
 
     private Byte[] enoisLogout(EnoisSessionStore sessions, HttpRequest request) {

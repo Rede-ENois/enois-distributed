@@ -18,6 +18,7 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     private static final String LOCK_NAME = "SHA2(CONCAT('enois-data/', DATABASE(), '/', ?), 256)";
     private static final String OWNS_LOCK = "IS_USED_LOCK(" + LOCK_NAME + ") = CONNECTION_ID()";
     private final Connection connection;
+    private final EnoisSecondFactorStore factors;
     private final String app;
     private boolean closed;
 
@@ -40,6 +41,7 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
         } catch (SQLException error) {
             throw new IllegalStateException("DATA_STATE: cannot connect to the MariaDB store");
         }
+        this.factors = new EnoisSecondFactorStore(connection);
         boolean ready = false;
         try (var statement = connection.prepareStatement("SELECT GET_LOCK(" + LOCK_NAME + ", 0)")) {
             statement.setString(1, app);
@@ -251,6 +253,12 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
 
     private void requireOpen() {
         if (closed) throw new IllegalStateException("DATA_STATE: MariaDB store closed; restart to acquire ownership");
+    }
+
+    @Override
+    public synchronized EnoisSecondFactorStore secondFactor() {
+        requireOpen();
+        return factors;
     }
 
     @Override
