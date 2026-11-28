@@ -54,7 +54,7 @@ test "gateway excludes idle and expired tunnel credentials", "integration" {
 
 test "gateway shutdown wakes in flight requests and polls and rejects restart", "integration" {
     var key = ApplicationProbe.keyFile()
-    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(5000, 2000, 1500, 4, 2, 4))
+    var gateway = Gateway("127.0.0.1", 0, 0, key, GatewayLimits(10000, 10000, 5000, 4, 2, 4))
     gateway.start()
     var probe = new GatewayProbe(gateway.port(), gateway.tunnelPort(), key)
     try {

@@ -125,7 +125,9 @@ One ready poll owns each session's poll slot. An unready exchange can withdraw
 while that poll waits. Completions match only a dispatched, still-pending request
 of that session before its local deadline; unknown, duplicate and late IDs cannot
 complete another request. Completion and replacement run under the same lock.
-Withdrawal and shutdown wake waiting work rather than leaving it until timeout.
+Withdrawal and shutdown wake waiting work. During shutdown the gateway gives
+woken tunnel polls up to one second to return `UNAVAILABLE` before cancelling
+any remaining calls.
 
 Worker HTTP responses are validated for status, body size and header structure
 before being accepted. The gateway supplies `X-Enois-Worker`, `X-Enois-App` and

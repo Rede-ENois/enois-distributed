@@ -1,5 +1,6 @@
 package engine.grpc;
 
+import io.grpc.Server;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerCredentials;
 import io.grpc.TlsServerCredentials;
@@ -7,11 +8,12 @@ import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import java.io.File;
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * JVM boundary for the nested gRPC handler types Kof cannot implement
- * (ServerCalls.UnaryMethod, TlsServerCredentials.ClientAuth). Everything
- * else about the server lives in Kof.
+ * (ServerCalls.UnaryMethod, TlsServerCredentials.ClientAuth) and checked interruption.
+ * Server lifecycle policy lives in Kof.
  */
 public final class RawGrpcServer {
     private RawGrpcServer() {}
@@ -31,5 +33,14 @@ public final class RawGrpcServer {
                 .trustManager(new File(trustPem))
                 .clientAuth(TlsServerCredentials.ClientAuth.REQUIRE)
                 .build();
+    }
+
+    public static boolean awaitTermination(Server server, long milliseconds) {
+        try {
+            return server.awaitTermination(milliseconds, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 }

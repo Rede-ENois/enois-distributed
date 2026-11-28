@@ -21,7 +21,7 @@ public final class GatewayProbe implements AutoCloseable {
     private final LeaseSigner signer;
     private ExecutorService closingPool;
     private Future<java.net.http.HttpResponse<byte[]>> closingHTTP;
-    private Future<Integer> closingPoll;
+    private Future<Status> closingPoll;
     private final byte[] deployment = AppCodec.create(AppCodec.deploy(AppCodec.deployRequest("admin", "demo", "1.0.0", "a,b")));
     public GatewayProbe(int httpPort, int tunnelPort, String file) {
         this.httpPort = httpPort; signer = new LeaseSigner(file);
@@ -33,8 +33,11 @@ public final class GatewayProbe implements AutoCloseable {
         return signer.issue(d,node,"other-session",30000);
     }
     private TunnelTask call(TunnelExchange request) {
+        return call(request, 2);
+    }
+    private TunnelTask call(TunnelExchange request, int timeoutSeconds) {
         byte[] reply = ClientCalls.blockingUnaryCall(channel, RawGrpc.unaryMethod("enois.application.v1.WorkerTunnel/Exchange"),
-            CallOptions.DEFAULT.withDeadlineAfter(2,TimeUnit.SECONDS), request.toByteArray());
+            CallOptions.DEFAULT.withDeadlineAfter(timeoutSeconds, TimeUnit.SECONDS), request.toByteArray());
         try { return TunnelTask.parseFrom(reply); } catch (Exception e) { throw new AssertionError(e); }
     }
     private static TunnelExchange poll(String token) { return TunnelExchange.newBuilder().setToken(token).setReady(true).build(); }
@@ -261,18 +264,38 @@ public final class GatewayProbe implements AutoCloseable {
         return true;
     }
     public void beginShutdown() throws Exception {
-        String a=token("a","session-a"), b=token("b","session-b");
-        call(poll(a)); closingPool=Executors.newVirtualThreadPerTaskExecutor();
-        closingHTTP=closingPool.submit(()->get("/apps/demo/inflight")); take(a);
-        call(poll(b));
-        closingPoll=closingPool.submit(()-> {
-            try { call(poll(b)); return 0; }
-            catch (StatusRuntimeException e) { return e.getStatus().getCode().value(); }
+        String worker = token("a", "session-a");
+        closingPool = Executors.newVirtualThreadPerTaskExecutor();
+        var firstPoll = closingPool.submit(() -> call(poll(worker), 10));
+        closingHTTP = closingPool.submit(() -> {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            do {
+                var response = get("/apps/demo/inflight");
+                if (response.statusCode() != 503) return response;
+                Thread.sleep(10);
+            } while (System.nanoTime() < until);
+            throw new AssertionError("worker did not admit the HTTP request before shutdown");
         });
-        Thread.sleep(75); code(10,poll(b));
+        check(!firstPoll.get(3, TimeUnit.SECONDS).getRequestId().isEmpty(), "first poll did not dispatch work");
+
+        var marker = closingPool.submit(() -> get("/apps/demo/marker"));
+        var task = take(worker);
+        closingPoll = closingPool.submit(() -> {
+            try {
+                call(complete(worker, task.getRequestId(), HttpFrames.response(200, "poll accepted")), 10);
+                return Status.OK;
+            } catch (StatusRuntimeException failure) {
+                return failure.getStatus();
+            }
+        });
+        // Completion proves this ready poll reached the router before shutdown starts.
+        check(marker.get(2, TimeUnit.SECONDS).statusCode() == 200, "shutdown poll did not reach the gateway");
     }
     public boolean shutdownFinished() throws Exception {
-        check(closingPoll.get(1,TimeUnit.SECONDS)==14,"shutdown did not cancel/wake tunnel poll");
+        var status = closingPoll.get(1, TimeUnit.SECONDS);
+        check(status.getCode() == Status.Code.UNAVAILABLE
+                && "gateway stopping or poll interrupted".equals(status.getDescription()),
+            "shutdown did not return the gateway's poll status: " + status);
         try { check(closingHTTP.get(1,TimeUnit.SECONDS).statusCode()==503,"shutdown HTTP response"); }
         catch (ExecutionException e) { check(e.getCause() instanceof java.io.IOException,"unexpected HTTP shutdown failure"); }
         return true;

@@ -185,12 +185,14 @@ class GatewayRouter implements GatewayHttpHandler {
         if (!message.getReady()) { return new Byte[0] }
         try {
             var deadline = System.nanoTime() + (this.limits.pollMs as Long) * 1000000L
-            while (System.nanoTime() < deadline) {
+            while (true) {
                 this.lock.lock()
                 try {
                     if (this.closed.get()) { throw "GATEWAY_CLOSED: gateway stopping" }
                     if (session.retired) { throw "GATEWAY_STALE: tunnel session replaced" }
-                    if (!session.ready || session.lease.getExpiresUnixMs() <= System.currentTimeMillis()) { return new Byte[0] }
+                    if (!session.ready || System.nanoTime() >= deadline || session.lease.getExpiresUnixMs() <= System.currentTimeMillis()) {
+                        return new Byte[0]
+                    }
                     var value = session.queue.poll()
                     if (value != null) {
                         var ticket = value as GatewayRequest
@@ -203,7 +205,6 @@ class GatewayRouter implements GatewayHttpHandler {
                 } finally { this.lock.unlock() }
                 if (!session.signal.await(deadline)) { throw "GATEWAY_CLOSED: tunnel poll interrupted" }
             }
-            return new Byte[0]
         } finally { this.endPoll(session) }
     }
 
