@@ -1,0 +1,34 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import internal.data_access.EnoisFeedCodec
+import internal.data_access.EnoisPosts
+import internal.data_access.EnoisSessionCodec
+import internal.state.EnoisFeedStore
+import internal.state.EnoisSessionStore
+import internal.state.StateStore
+import java.lang.System
+
+class EnoisFeed {
+    public Byte[] list(StateStore state, EnoisSessionStore sessions, HttpRequest request) {
+        if (request.getMethod() != "GET") {
+            return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.")
+        }
+        var now = System.currentTimeMillis()
+        var session = resolveEnoisSession(sessions, request, now)
+        if (!session.found() || session.id().isEmpty()) {
+            return EnoisSessionCodec.error(401, "UNAUTHENTICATED", "Sessao invalida ou expirada.")
+        }
+        if (!verifiedEnoisIdentity(session)) {
+            return EnoisSessionCodec.error(403, "EMAIL_NOT_VERIFIED", "Confirme seu e-mail ou ative a verificacao em duas etapas para usar a plataforma.")
+        }
+        var input = EnoisFeedCodec.input(request)
+        if (!input.hasParameters()) {
+            return EnoisSessionCodec.error(400, "BAD_REQUEST", "Parametro de consulta invalido.")
+        }
+        if (!input.hasCursor()) {
+            return EnoisSessionCodec.error(400, "INVALID_CURSOR", "Cursor invalido.")
+        }
+        return EnoisSessionCodec.commandResponse(200, EnoisFeedStore.from(state).page(session.id(), input, now))
+    }
+}
