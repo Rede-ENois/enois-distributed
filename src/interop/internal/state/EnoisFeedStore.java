@@ -3,6 +3,7 @@ package internal.state;
 import internal.data_access.EnoisFeedCodec;
 import internal.data_access.EnoisFeedCodec.Cursor;
 import internal.data_access.EnoisFeedCodec.Input;
+import internal.data_access.EnoisFeedCodec.PollView;
 import internal.data_access.EnoisFeedCodec.Tab;
 import internal.data_access.EnoisPostCodec;
 import java.sql.Connection;
@@ -10,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -54,7 +56,7 @@ public final class EnoisFeedStore {
             WHERE p.status = 'ACTIVE' AND p.deleted_at IS NULL AND p.author_identity = 'SOCIAL'
               AND (p.expires_at IS NULL OR p.expires_at > r.now_at)
               AND p.channel_id IS NULL AND p.repost_of IS NULL
-              AND p.type NOT IN ('POLL', 'BUSINESS')
+              AND p.type <> 'BUSINESS'
               AND (p.community_id IS NULL OR c.id IS NOT NULL)
               AND (p.visibility = 'PUBLIC' OR (p.visibility = 'CONNECTIONS' AND r.user_id <> ''
                 AND (p.author_id = r.user_id OR p.author_id IN (SELECT user_id FROM friends))))
@@ -72,6 +74,21 @@ public final class EnoisFeedStore {
     EnoisFeedStore(Connection connection) { this.connection = connection; }
 
     public static EnoisFeedStore from(StateStore store) { return ((MariaDbStateStore) store).feed(); }
+
+    public void advanceSeen(String viewer, Instant seen, long now) {
+        try (var query = connection.prepareStatement("""
+                INSERT INTO feed_seen_markers (user_id, last_seen_at, updated_at) VALUES (?, ?, ?)
+                ON DUPLICATE KEY UPDATE last_seen_at = GREATEST(last_seen_at, VALUES(last_seen_at)),
+                    updated_at = VALUES(updated_at)
+                """)) {
+            query.setString(1, viewer);
+            query.setTimestamp(2, Timestamp.from(seen.truncatedTo(ChronoUnit.MICROS)));
+            query.setTimestamp(3, new Timestamp(now));
+            query.executeUpdate();
+        } catch (SQLException failure) {
+            throw unavailable(failure);
+        }
+    }
 
     public String read(String id, String viewer, long now) {
         try {
@@ -261,6 +278,56 @@ public final class EnoisFeedStore {
             }
         }
         for (var row : page) row.view().put("currentUserReaction", myReactions.get(row.id()));
+        enrichPolls(page.stream().filter(row -> "POLL".equals(row.view().get("type"))).toList(), viewer);
+    }
+
+    private void enrichPolls(List<Row> posts, String viewer) throws SQLException {
+        if (posts.isEmpty()) return;
+        String ids = placeholders(posts.size());
+        var options = new LinkedHashMap<String, PollOptions>();
+        try (var query = connection.prepareStatement("""
+                SELECT o.post_id, o.position, o.text, c.multiple_choice, c.ends_at,
+                       COUNT(v.id) AS votes, MAX(v.user_id = ?) AS my_vote
+                FROM poll_options o
+                LEFT JOIN poll_configs c ON c.post_id = o.post_id
+                LEFT JOIN poll_votes v ON v.post_id = o.post_id AND v.option_position = o.position
+                WHERE o.post_id IN (%s)
+                GROUP BY o.post_id, o.position, o.text, c.multiple_choice, c.ends_at
+                ORDER BY o.post_id, o.position
+                """.formatted(ids))) {
+            query.setString(1, viewer.isEmpty() ? null : viewer);
+            bindIds(query, posts, 2);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String post = rows.getString("post_id");
+                    var poll = options.get(post);
+                    if (poll == null) {
+                        Timestamp end = rows.getTimestamp("ends_at");
+                        poll = new PollOptions(rows.getBoolean("multiple_choice"), end == null ? null : end.toInstant().toString());
+                        options.put(post, poll);
+                    }
+                    poll.options().add(rows.getString("text"));
+                    poll.counts().add(rows.getLong("votes"));
+                    if (rows.getBoolean("my_vote")) poll.myVotes().add(rows.getInt("position"));
+                }
+            }
+        }
+        var voters = new LinkedHashMap<String, Long>();
+        try (var query = connection.prepareStatement("""
+                SELECT post_id, COUNT(DISTINCT user_id) FROM poll_votes WHERE post_id IN (%s) GROUP BY post_id
+                """.formatted(ids))) {
+            bindIds(query, posts, 1);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) voters.put(rows.getString(1), rows.getLong(2));
+            }
+        }
+        for (var row : posts) {
+            var poll = options.get(row.id());
+            if (poll != null) {
+                row.view().put("poll", new PollView(poll.options(), poll.counts(), poll.myVotes(),
+                        voters.getOrDefault(row.id(), 0L), poll.multipleChoice(), poll.endsAt()));
+            }
+        }
     }
 
     private static String placeholders(int count) { return String.join(", ", Collections.nCopies(count, "?")); }
@@ -274,4 +341,11 @@ public final class EnoisFeedStore {
     }
 
     private record Row(String id, Instant createdAt, int reactions, boolean preferred, Map<String, Object> view) {}
+
+    private record PollOptions(boolean multipleChoice, String endsAt, List<String> options, List<Long> counts,
+                               List<Integer> myVotes) {
+        private PollOptions(boolean multipleChoice, String endsAt) {
+            this(multipleChoice, endsAt, new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+        }
+    }
 }

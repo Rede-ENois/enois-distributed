@@ -25,6 +25,7 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     private final EnoisPostStore posts;
     private final EnoisFeedStore feed;
     private final EnoisNotificationStore notifications;
+    private final EnoisConversationStore conversations;
     private final String app;
     private boolean closed;
 
@@ -58,6 +59,7 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
         this.posts = new EnoisPostStore(connection);
         this.feed = new EnoisFeedStore(connection);
         this.notifications = new EnoisNotificationStore(connection);
+        this.conversations = new EnoisConversationStore(connection);
         boolean ready = false;
         try (var statement = connection.prepareStatement("SELECT GET_LOCK(" + LOCK_NAME + ", 0)")) {
             statement.setString(1, app);
@@ -308,6 +310,11 @@ public final class MariaDbStateStore implements StateStore, EnoisSessionStore {
     synchronized EnoisNotificationStore notifications() {
         requireOpen();
         return notifications;
+    }
+
+    synchronized EnoisConversationStore conversations() {
+        requireOpen();
+        return conversations;
     }
 
     @Override

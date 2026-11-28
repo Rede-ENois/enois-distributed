@@ -1,10 +1,16 @@
 package internal.data_access;
 
 import application.protocol.HttpRequest;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonSyntaxException;
+import com.google.gson.Strictness;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashSet;
@@ -15,6 +21,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 public final class EnoisFeedCodec {
+    private static final Gson REQUEST_JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final Pattern BASE64_URL = Pattern.compile("[A-Za-z0-9_-]+={0,2}");
     private static final Instant MIN_TIME = Instant.parse("1000-01-02T00:00:00Z");
     public static final Instant MAX_TIME = Instant.parse("9999-12-31T23:59:59Z");
@@ -48,6 +55,24 @@ public final class EnoisFeedCodec {
     }
 
     public record Page(List<Map<String, Object>> items, String nextCursor, String lastSeenAt) {}
+
+    public record PollView(List<String> options, List<Long> counts, List<Integer> myVotes, long totalVotes,
+                           boolean multipleChoice, String endsAt) {}
+
+    public static Instant seenUntil(HttpRequest request, long nowMillis) {
+        if (!request.getBody().isValidUtf8()) return null;
+        try {
+            var body = REQUEST_JSON.fromJson(request.getBody().toStringUtf8(), JsonObject.class);
+            var field = body == null ? null : body.get("seenUntil");
+            if (field == null || !field.isJsonPrimitive() || !field.getAsJsonPrimitive().isString()) return null;
+            Instant seen = Instant.parse(field.getAsString());
+            if (seen.isBefore(Instant.parse("1000-01-01T00:00:00Z"))) return null;
+            Instant now = Instant.ofEpochMilli(nowMillis);
+            return seen.isAfter(now) ? now : seen;
+        } catch (JsonSyntaxException | DateTimeException failure) {
+            return null;
+        }
+    }
 
     public static Input input(HttpRequest request) {
         Tab tab;

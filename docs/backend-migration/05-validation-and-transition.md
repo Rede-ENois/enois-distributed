@@ -48,6 +48,27 @@ rollback to the Java owner. Both owners also passed the notification context,
 pagination, and acknowledgement checks. The native-to-Java rollback replayed
 an acknowledgement with the same idempotency key.
 
+The feed marker and poll rehearsal passed on November 28, 2026. Both owners
+returned an empty `204` for a valid marker write, enforced session and CSRF
+checks at the browser API, kept the marker forward-only, and capped future
+values at server time. The native run also checked poll option order, zero
+counts, distinct voters, per-viewer selections, legacy defaults, and
+private-channel exclusion. After spare replica takeover and rollback to the
+Java data owner, the same MariaDB schema preserved the marker and poll
+results. The separate native identity and state restore regression also
+passed.
+
+The conversation rehearsal passed on November 28, 2026, on disposable
+MariaDB with all 324 Flyway migrations. It checked the inbox, search,
+archive, unread totals, detail, and history through the gateway. The checks
+covered participant authorization, per-viewer hiding, ciphertext and reply
+visibility, and equal-time history pagination. Archive and restore preserved
+the other participant's inbox. A spare replica served the inbox after failover,
+and the Java owner replayed the native archive receipt after rollback without
+archiving the conversation again. The separate workload handoff probe
+verified that the local ingress proof survives data lease renewal and changes
+on reassignment.
+
 The rollback rehearsal also passed with MariaDB at UTC−03:00 and both data
 owners using UTC JDBC sessions. After native Data Access stopped, the Java
 owner served the native-issued session, read the post and replayed the same

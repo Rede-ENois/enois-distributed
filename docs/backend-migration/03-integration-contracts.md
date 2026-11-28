@@ -27,7 +27,8 @@ the semantics required for future integration.
   serves login, second-factor verification, refresh, logout, session lookup,
   registration, email confirmation and resend, post readback, and publication
   under `/api` and the corresponding v1 aliases. It also admits feed and
-  notification reads and the two notification acknowledgement commands.
+  notification reads, feed marker writes, and the two notification
+  acknowledgement commands.
   Registration also exposes
   `GET /auth/config` and `GET /auth/signup-challenge`. These routes carry
   session and CORS headers. Browser-cookie writes require CSRF. Signup,
@@ -45,11 +46,23 @@ the semantics required for future integration.
   The data owner applies the existing signup guards and sends mail over SMTP.
   Native Data Access implements the same registration and verification
   operations. Both owners support notification reads and acknowledgements.
-  Both owners serve authenticated `GET /feed`. The native owner uses the
-  existing session and MariaDB tables and returns `items`, `nextCursor`, and
-  `lastSeenAt` for the first `FOR_YOU` page. Native listing and post readback
-  cover social posts without attachments, polls, or quoted reposts. The `FOR_YOU`
-  merge of pure reposts and feed marker writes still need a native implementation.
+  Both owners serve authenticated `GET /feed` and `POST /feed/seen`.
+  The write takes an ISO timestamp in `seenUntil` and returns `204`. The
+  owner clamps a future timestamp to server time and atomically retains the
+  larger of the stored and submitted values. Reads include `lastSeenAt` on
+  the first `FOR_YOU` page. Native listing and post readback cover social
+  posts without attachments or quoted reposts, and include poll options,
+  vote counts, and the viewer's selections. Pure reposts in `FOR_YOU` and
+  poll voting still need a native implementation.
+- Both owners support authenticated reads for the inbox, archive, search,
+  unread count, conversation detail, and message history. Detail and history
+  require current membership. Each viewer's hidden messages are excluded from
+  history, quoted previews, inbox previews, and unread counts. The history
+  projection preserves ciphertext and attachment identifiers. The buffered
+  tunnel can return a shorter page with a continuation cursor when messages
+  approach its response limit. Archive and restore scope updates to the
+  authenticated viewer and commit the Java-compatible command receipt with
+  the state change. Both browser aliases preserve cookie CSRF and replay keys.
 - For session writes and signup reads, the gateway discards inbound `X-Enois-*`
   headers and supplies the TCP peer address. The assigned worker authenticates
   that address to Java using the current data grant and the pinned HTTPS listener.
@@ -84,16 +97,13 @@ assignment generation, and data-schema compatibility distinct.
 ## Workload context between agent and Java
 
 [WorkerApplication.assign](../../src/interop/internal/application/WorkerApplication.java)
-refreshes the bundled example backend's data token on matching assignments.
-For `http` mode it configures only the backend URL. The external Java process
-currently receives neither its assignment's data endpoint nor renewed token.
-A static startup variable cannot handle grants that expire with the controller
-lease, ten seconds by default.
-
-Recommended implementation direction: an authenticated local IPC interface,
-such as a private Unix socket in the replica namespace, from which Java obtains
-one immutable current workload context. Select its exact mechanism in work
-package J2. Required properties:
+refreshes an authenticated Unix-socket snapshot for `java` mode. The `ENJ2`
+frame carries the current data lease and a local ingress proof key. The agent
+keeps the proof key across data lease renewal for the same assignment and
+replaces it when the assignment is withdrawn or its identity changes. Java
+checks the proof before forwarding the client address to Data Access.
+Update the agent and replica together for `ENJ2`. The new replica can also read
+an older agent's `ENJ1` frame during rollback.
 
 - Bind app/node/session, deployment revision/generation, data endpoint, scoped
   credential, and expiry into one context snapshot; never mix old authority with

@@ -58,6 +58,8 @@ class GatewayRouter implements GatewayHttpHandler {
         route = this.applicationPath(route)
         if (route == "/auth/me" || route == "/auth/config" || route == "/auth/signup-challenge"
                 || route == "/feed" || route == "/notifications" || route == "/notifications/unread-summary"
+                || route == "/conversations" || route == "/conversations/archived" || route == "/conversations/search"
+                || route == "/conversations/unread-count" || route.matches("/conversations/conversation_[A-Za-z0-9_.-]{1,242}(/messages)?")
                 || this.browserWrite(route)) {
             return true
         }
@@ -73,9 +75,10 @@ class GatewayRouter implements GatewayHttpHandler {
     }
 
     private Bool browserWrite(String path) {
-        return path == "/feed/posts" || path == "/auth/login" || path == "/auth/2fa/verify" ||
+        return path == "/feed/posts" || path == "/feed/seen" || path == "/auth/login" || path == "/auth/2fa/verify" ||
             path == "/auth/refresh" || path == "/auth/logout" || path == "/auth/signup" ||
             path == "/auth/email/verify" || path == "/auth/email/resend" ||
+            path == "/conversations/hide" || path == "/conversations/unhide" ||
             path == "/notifications/read-all" || path.matches("/notifications/[A-Za-z0-9_.-]{1,255}/read")
     }
 

@@ -3,7 +3,7 @@
 import argparse
 import base64
 from contextlib import ExitStack, closing
-from datetime import datetime
+from datetime import UTC, datetime
 import hashlib
 from email import message_from_bytes, policy
 from http.client import HTTPConnection
@@ -96,6 +96,167 @@ def signup_mail_token(relay, expected_origin):
     url = urlsplit(link.group())
     assert url.scheme + "://" + url.netloc == expected_origin
     return parse_qs(url.query)["token"][0]
+
+
+def check_feed_marker(request, other_client, auth_headers):
+    def post(value, path="/feed/seen"):
+        headers, body = request(path, 204, "POST", json.dumps({"seenUntil": value}).encode(), auth_headers)
+        assert not body and headers["Cache-Control"] == "no-store"
+
+    def marker(query="", **options):
+        _, body = request("/feed" + query, 200, **options)
+        return json.loads(body)["lastSeenAt"]
+
+    preflight, _ = request("/v1/feed/seen", 200, "OPTIONS", headers={
+        "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "Content-Type,X-CSRF-Protection"})
+    assert preflight["Access-Control-Allow-Credentials"] == "true"
+    assert preflight["Access-Control-Allow-Origin"]
+    valid = "2026-04-01T09:12:03.123456Z"
+    _, csrf = request("/feed/seen", 403, "POST", json.dumps({"seenUntil": valid}).encode(),
+                      {"Content-Type": "application/json"})
+    assert json.loads(csrf)["code"] == "CSRF_REQUIRED"
+    for invalid in (b"", b"{}", b"{", b'{"seenUntil":42}', b'{"seenUntil":"bad"}',
+                    b'{"seenUntil":"0900-01-01T00:00:00Z"}'):
+        _, body = request("/feed/seen", 400, "POST", invalid, auth_headers)
+        assert json.loads(body)["code"] == "INVALID_SEEN_UNTIL"
+    request("/feed/seen", 413, "POST", b" " * 16385, auth_headers)
+
+    post(valid, "/v1/feed/seen")
+    post("2026-04-01T09:12:03Z")
+    assert marker() == valid
+    assert marker("?tab=ALL") is None
+    assert marker(client=other_client) is None
+    before = datetime.now(UTC)
+    post("9999-12-31T23:59:59Z")
+    after = datetime.now(UTC)
+    capped = marker()
+    assert before.timestamp() - 0.01 <= datetime.fromisoformat(capped).timestamp() <= after.timestamp()
+    return capped
+
+
+MULTIPLE_POLL = {"options": ["Kof", "Java", "SQL"], "counts": [1, 0, 2], "myVotes": [0, 2],
+                 "totalVotes": 2, "multipleChoice": True, "endsAt": "2031-07-14T12:30:00Z"}
+
+
+def seed_conversations(sql, other_id):
+    sql("USE j6; SET time_zone='+00:00'; SET @base='2026-09-10 14:20:00';"
+        "INSERT INTO conversations (id,kind,title,created_by,created_at,updated_at) VALUES "
+        "('conversation_social','DIRECT','Social fixture','j6-user',@base,'2026-09-10 14:23:00'),"
+        "('conversation_work','JOB','Professional fixture','j6-user',@base,'2026-09-10 14:22:00'),"
+        "('conversation_archived','GROUP','Archive fixture','j6-user',@base,@base);"
+        "INSERT INTO conversation_participants (conversation_id,user_id,joined_at,last_read_at,hidden_at) VALUES "
+        "('conversation_social','j6-user',@base,@base,NULL),"
+        f"('conversation_social','{other_id}',@base,'2026-09-10 14:22:00',NULL),"
+        "('conversation_work','j6-user',@base,NULL,NULL),"
+        "('conversation_work','notice-author',@base,NULL,NULL),"
+        "('conversation_archived','j6-user',@base,NULL,'2026-09-10 14:22:00');"
+        "INSERT INTO messages (id,conversation_id,sender_id,text,created_at,media_ids,media_spoiler,e2e,iv,encrypted_keys,reply_to_id) VALUES "
+        "('message_old','conversation_social','j6-user','Original',@base,'media_a, media_b',TRUE,FALSE,NULL,NULL,NULL),"
+        f"('message_a','conversation_social','{other_id}','Visible','2026-09-10 14:23:00',NULL,FALSE,FALSE,NULL,NULL,'message_old'),"
+        "('message_b','conversation_social','j6-user','ciphertext','2026-09-10 14:23:00',NULL,FALSE,TRUE,'fixture-iv','{}','message_hidden'),"
+        f"('message_hidden','conversation_social','{other_id}','Hidden from one viewer','2026-09-10 14:24:00',NULL,FALSE,FALSE,NULL,NULL,NULL),"
+        "('message_work','conversation_work','notice-author','Work note','2026-09-10 14:22:00',NULL,FALSE,FALSE,NULL,NULL,NULL);"
+        "INSERT INTO message_hidden (id,user_id,message_id,created_at) VALUES ('hide-fixture','j6-user','message_hidden',@base);"
+        "INSERT INTO message_reactions (id,message_id,user_id,reaction_type,created_at) "
+        "VALUES ('react-fixture','message_b','j6-user','LIKE',@base);")
+
+
+def check_conversations(request, other_client):
+    def get(path, status=200, **options):
+        _, body = request(path, status, **options)
+        return json.loads(body)
+
+    inbox = get("/v1/conversations")["items"]
+    by_id = {row["id"]: row for row in inbox}
+    assert set(by_id) == {"conversation_social", "conversation_work"}
+    social = by_id["conversation_social"]
+    assert social["context"] == "SOCIAL" and social["unread"] == 2
+    assert social["lastMessage"] == "ciphertext" and social["lastMessageE2e"] is True
+    assert social["lastMessageIv"] == "fixture-iv" and social["lastMessageEncryptedKeys"] == "{}"
+    assert social["identities"] == {} and social["otherLastReadAt"] == "2026-09-10T14:22:00Z"
+    assert by_id["conversation_work"]["identities"]["notice-author"]["name"] == "Fixture Work"
+    assert [row["id"] for row in get("/conversations/archived?context=SOCIAL")["items"]] == ["conversation_archived"]
+    assert get("/conversations/unread-count?context=social") == {"count": 2}
+    assert get("/conversations/unread-count?context=PROFESSIONAL") == {"count": 1}
+    assert get("/conversations/unread-count?context=bad", 400)["code"] == "INVALID_CONTEXT"
+    assert [row["id"] for row in get("/conversations/search?q=professional")["items"]] == ["conversation_work"]
+    assert get("/conversations?cursor=bad!", 400)["code"] == "INVALID_CURSOR"
+
+    single = "/conversations/conversation_social"
+    assert get(single)["lastMessage"] == "ciphertext"
+    assert get(single, client=other_client)["lastMessage"] == "Hidden from one viewer"
+    assert get("/conversations/conversation_work", 403, client=other_client)["code"] == "NOT_PARTICIPANT"
+    assert get("/conversations/conversation_work/messages", 403, client=other_client)["code"] == "NOT_PARTICIPANT"
+    assert get("/conversations/conversation_unknown/messages", 403)["code"] == "NOT_PARTICIPANT"
+    first = get(single + "/messages?limit=1")
+    message, = first["items"]
+    assert message["id"] == "message_b" and message["e2e"] is True and message["encryptedKeys"] == "{}"
+    assert message["replyToId"] == "message_hidden" and message["replyTo"] is None
+    assert message["reactions"] == {"LIKE": 1} and message["myReaction"] == "LIKE"
+    second = get(single + "/messages?limit=1&cursor=" + first["nextCursor"])
+    message, = second["items"]
+    assert message["id"] == "message_a" and message["replyTo"]["id"] == "message_old"
+    assert message["replyTo"]["mediaIds"] == ["media_a", "media_b"] and message["replyTo"]["mediaSpoiler"]
+    other_messages = get(single + "/messages", client=other_client)["items"]
+    other_ciphertext = next(row for row in other_messages if row["id"] == "message_b")
+    assert other_ciphertext["replyTo"]["text"] == "Hidden from one viewer" and other_ciphertext["myReaction"] is None
+
+
+def check_conversation_archive(request, other_client, auth_headers):
+    path = "/conversations/hide"
+    selection = b'{"ids":["conversation_social","conversation_social"]}'
+    headers = auth_headers | {"Idempotency-Key": "archive-conversation-fixture"}
+    _, csrf = request(path, 403, "POST", selection, {"Content-Type": "application/json"})
+    assert json.loads(csrf)["code"] == "CSRF_REQUIRED"
+    _, empty = request(path, 400, "POST", b'{"ids":[]}', headers)
+    assert json.loads(empty)["code"] == "EMPTY_CONVERSATION_LIST"
+    _, hidden = request("/v1" + path, 200, "POST", selection, headers)
+    _, replay = request(path, 200, "POST", selection, headers)
+    assert hidden == replay and json.loads(hidden) == {"hidden": 1}
+    _, changed = request(path, 409, "POST", b'{"ids":["conversation_work"]}', headers)
+    assert json.loads(changed)["code"] == "IDEMPOTENCY_PAYLOAD_CONFLICT"
+    _, home = request("/conversations?context=SOCIAL", 200)
+    assert not json.loads(home)["items"]
+    _, peer = request("/conversations?context=SOCIAL", 200, client=other_client)
+    assert [item["id"] for item in json.loads(peer)["items"]] == ["conversation_social"]
+    _, outside = request(path, 200, "POST", b'{"ids":["conversation_work"]}', headers, other_client)
+    assert json.loads(outside) == {"hidden": 0}
+    _, restored = request("/conversations/unhide", 200, "POST", selection, headers)
+    assert json.loads(restored) == {"restored": 1}
+    _, home = request("/conversations?context=SOCIAL", 200)
+    assert [item["id"] for item in json.loads(home)["items"]] == ["conversation_social"]
+    return selection, headers, hidden
+
+
+def check_native_polls(request, sql, other_id, other_client, bare):
+    sql("USE j6; SET time_zone='+00:00';"
+        "INSERT INTO posts (id,author_id,type,content,created_at,visibility,reactions,comments,saves,shares,"
+        "status,author_identity,channel_id) VALUES "
+        "('feed-poll-multi','j6-user','POLL','Poll fixture',CURRENT_TIMESTAMP,'PUBLIC',0,0,0,0,'ACTIVE','SOCIAL',NULL),"
+        "('feed-poll-old','j6-user','POLL','Legacy poll',CURRENT_TIMESTAMP,'PUBLIC',0,0,0,0,'ACTIVE','SOCIAL',NULL),"
+        "('feed-poll-private','j6-user','POLL','Private poll',CURRENT_TIMESTAMP,'PUBLIC',0,0,0,0,'ACTIVE','SOCIAL','private');"
+        "INSERT INTO poll_options (id,post_id,position,text) VALUES "
+        "('opt-2','feed-poll-multi',2,'SQL'),('opt-0','feed-poll-multi',0,'Kof'),('opt-1','feed-poll-multi',1,'Java'),"
+        "('opt-old-0','feed-poll-old',0,'First'),('opt-old-1','feed-poll-old',1,'Second'),"
+        "('opt-private','feed-poll-private',0,'Private');"
+        "INSERT INTO poll_votes (id,post_id,user_id,option_position,created_at) VALUES "
+        "('vote-2','feed-poll-multi','j6-user',2,CURRENT_TIMESTAMP),"
+        "('vote-0','feed-poll-multi','j6-user',0,CURRENT_TIMESTAMP),"
+        f"('vote-peer','feed-poll-multi','{other_id}',2,CURRENT_TIMESTAMP);"
+        "INSERT INTO poll_configs (post_id,multiple_choice,ends_at) VALUES "
+        "('feed-poll-multi',TRUE,'2031-07-14 12:30:00');")
+    _, feed = request("/v1/feed?tab=ALL&type=POLL", 200)
+    polls = {item["id"]: item["poll"] for item in json.loads(feed)["items"]}
+    assert set(polls) == {"feed-poll-multi", "feed-poll-old"}
+    assert polls["feed-poll-multi"] == MULTIPLE_POLL
+    assert polls["feed-poll-old"] == {"options": ["First", "Second"], "counts": [0, 0], "myVotes": [],
+                                     "totalVotes": 0, "multipleChoice": False, "endsAt": None}
+    path = "/feed/posts/feed-poll-multi"
+    _, detail = request(path, 200, client=other_client)
+    assert json.loads(detail)["poll"] == MULTIPLE_POLL | {"myVotes": [2]}
+    _, public_detail = request(path, 200, client=bare)
+    assert json.loads(public_detail)["poll"] == MULTIPLE_POLL | {"myVotes": []}
+    request("/feed/posts/feed-poll-private", 404)
 
 
 def check_native_feed(request, sql, post_id, other_id, other_client):
@@ -354,6 +515,8 @@ def main():
             "signup_challenge_nonces": "INSERT, DELETE", "two_factor_challenges": "INSERT, UPDATE, DELETE",
             "user_two_factor_secrets": "UPDATE", "two_factor_backup_codes": "UPDATE",
             "password_reset_tokens": "INSERT, DELETE", "known_devices": "INSERT", "notifications": "INSERT, UPDATE",
+            "feed_seen_markers": "INSERT, UPDATE",
+            "conversation_participants": "UPDATE",
             "posts": "INSERT", "post_tags": "INSERT", "outbox_events": "INSERT",
         }.items():
             sql(f"GRANT {privileges} ON j6.{table} TO {native_user};")
@@ -550,6 +713,13 @@ def main():
         request("/notifications/notice-social/read", 405, client=bare)
         request("/notifications/notice-social/archive", 404, "POST", b"", client=bare)
         request("/feed", 401, client=bare)
+        request("/feed/seen", 405, client=bare)
+        request("/feed/seen", 401, "POST", b'{"seenUntil":"2026-04-01T00:00:00Z"}', auth_headers, bare)
+        request("/conversations", 401, client=bare)
+        request("/v1/conversations/unread-count", 401, client=bare)
+        request("/conversations/conversation_social/messages", 401, client=bare)
+        request("/conversations", 405, "POST", b"{}", auth_headers, bare)
+        request("/conversations/hide", 401, "POST", b'{"ids":["conversation_social"]}', auth_headers, bare)
 
         registration_jar = CookieJar()
         registration = build_opener(HTTPSHandler(context=public), HTTPCookieProcessor(registration_jar))
@@ -684,6 +854,16 @@ def main():
             request(post, 404, client=bare)
             sql(f"UPDATE j6.posts SET expires_at=NULL WHERE id='{post_id}'")
             check_native_feed(request, sql, post_id, registration_id, registration)
+            check_native_polls(request, sql, registration_id, registration, bare)
+            seed_conversations(sql, registration_id)
+            check_conversations(request, registration)
+            archive_selection, archive_headers, archive_response = check_conversation_archive(request, registration, auth_headers)
+            sql("INSERT INTO j6.system_flags (name,flag_value,updated_at) VALUES ('panic_mode','true',CURRENT_TIMESTAMP) "
+                "ON DUPLICATE KEY UPDATE flag_value='true'")
+            _, panic = request("/feed/seen", 429, "POST", b'{"seenUntil":"2026-04-01T00:00:00Z"}', auth_headers)
+            assert json.loads(panic)["code"] == "PANIC_MODE"
+            sql("UPDATE j6.system_flags SET flag_value='false' WHERE name='panic_mode'")
+        final_marker = check_feed_marker(request, registration, auth_headers)
         writer = writes["X-Enois-Worker"]
         other, = initial - {writer}
 
@@ -716,6 +896,13 @@ def main():
                 return headers["X-Enois-Worker"] == spare
 
             wait_until(spare_feed, "native feed remains visible through the spare replica")
+
+            def spare_inbox():
+                headers, body = request("/conversations?context=SOCIAL", 200)
+                assert [item["id"] for item in json.loads(body)["items"]] == ["conversation_social"]
+                return headers["X-Enois-Worker"] == spare
+
+            wait_until(spare_inbox, "private inbox remains available through the spare replica")
         _, replay = request("/feed/posts", 201, "POST", publication, idem)
         assert replay == result
         request("/feed/posts", 409, "POST", publication.replace(b"ensaio", b"outro"), idem)
@@ -765,6 +952,15 @@ def main():
             assert json.loads(rollback_post)["id"] == post_id
             _, rollback_feed = request("/feed?tab=ALL&type=QUESTION", 200)
             assert [item["id"] for item in json.loads(rollback_feed)["items"]] == ["feed-tie-b"]
+            _, rollback_marker = request("/feed", 200)
+            assert json.loads(rollback_marker)["lastSeenAt"] == final_marker
+            _, rollback_poll = request("/feed/posts/feed-poll-multi", 200)
+            assert json.loads(rollback_poll)["poll"] == MULTIPLE_POLL
+            check_conversations(request, registration)
+            _, archive_replay = request("/conversations/hide", 200, "POST", archive_selection, archive_headers)
+            assert archive_replay == archive_response
+            _, inbox = request("/conversations?context=SOCIAL", 200)
+            assert [item["id"] for item in json.loads(inbox)["items"]] == ["conversation_social"]
             _, rollback_replay = request("/feed/posts", 201, "POST", publication, idem)
             assert rollback_replay == result and sql("USE j6;" + count_query).strip() == "1"
             _, rollback_notice = request(read_path, 200, "POST", b"", read_headers)

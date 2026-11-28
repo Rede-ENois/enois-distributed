@@ -32,10 +32,11 @@ public final class EnoisPostStore {
                   'user_blocks', 'user_mutes', 'parental_links', 'system_flags', 'outbox_events', 'notifications',
                   'corporate_profiles', 'communities', 'groups', 'events', 'event_attendees',
                   'articles', 'user_connections', 'user_preferences', 'feed_seen_markers', 'community_members',
-                  'blog_subscriptions', 'blogs', 'comments', 'saved_posts'
+                  'blog_subscriptions', 'blogs', 'comments', 'saved_posts', 'poll_options', 'poll_votes', 'poll_configs',
+                  'conversations', 'conversation_participants', 'messages', 'message_hidden', 'message_reactions'
                 )
                 """); var row = lookup.executeQuery()) {
-            return row.next() && row.getInt(1) == 39;
+            return row.next() && row.getInt(1) == 47;
         } catch (SQLException failure) { throw unavailable(); }
     }
 
