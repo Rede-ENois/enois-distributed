@@ -13,6 +13,7 @@ import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -20,15 +21,19 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
-/** Private IPC for the operator-installed Java replica. Only the scoped data lease crosses it. */
+/** Private IPC for the operator-installed Java replica and its local ingress proof. */
 final class JavaWorkload implements AutoCloseable {
-    private static final int MAGIC = 0x454e4a31;
+    private static final int MAGIC = 0x454e4a32;
     private static final int MAX_FRAME = 16384;
-    private record Snapshot(long expiry, byte[] frame) {}
+    private record AssignmentIdentity(String revision, long generation, String node, String session) {}
+    private record Snapshot(long expiry, byte[] frame, AssignmentIdentity identity, String ingressKey) {}
 
     private final Path socket;
     private final UserPrincipal owner;
@@ -37,6 +42,7 @@ final class JavaWorkload implements AutoCloseable {
     private final ServerSocketChannel listener;
     private final Thread server;
     private final AtomicReference<Snapshot> current = new AtomicReference<>();
+    private final SecureRandom random = new SecureRandom();
 
     static void validateConfiguration() {
         String version = required("WORKER_JAVA_VERSION");
@@ -118,6 +124,11 @@ final class JavaWorkload implements AutoCloseable {
                 || lease.getSessionId().isBlank() || expiry <= System.currentTimeMillis()) {
             throw new IOException("invalid or expired Java data lease");
         }
+        var identity = new AssignmentIdentity(assignment.getRevision(), assignment.getGeneration(),
+                lease.getNodeId(), lease.getSessionId());
+        var previous = current.get();
+        String ingressKey = previous != null && identity.equals(previous.identity())
+                && previous.expiry() > System.currentTimeMillis() ? previous.ingressKey() : newIngressKey();
         var buffer = new ByteArrayOutputStream();
         try (var output = new DataOutputStream(buffer)) {
             output.writeInt(MAGIC);
@@ -131,9 +142,28 @@ final class JavaWorkload implements AutoCloseable {
             output.writeLong(expiry);
             output.writeUTF(endpoint.toString());
             output.writeUTF(token);
+            output.writeUTF(ingressKey);
         }
         if (buffer.size() > MAX_FRAME) throw new IOException("Java context exceeds frame limit");
-        current.set(new Snapshot(expiry, buffer.toByteArray()));
+        current.set(new Snapshot(expiry, buffer.toByteArray(), identity, ingressKey));
+    }
+
+    private String newIngressKey() {
+        byte[] key = new byte[32];
+        random.nextBytes(key);
+        return HexFormat.of().formatHex(key);
+    }
+
+    String ingressProof(String address) {
+        var snapshot = current.get();
+        if (snapshot == null || snapshot.expiry() <= System.currentTimeMillis()) return "";
+        try {
+            var mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(snapshot.ingressKey().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(("j6-ingress\n" + address).getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.GeneralSecurityException failure) {
+            throw new IllegalStateException("Cannot authenticate Java ingress context", failure);
+        }
     }
 
     void withdraw() {

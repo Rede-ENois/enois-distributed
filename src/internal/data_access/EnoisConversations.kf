@@ -1,0 +1,85 @@
+package internal.data_access
+
+import application.protocol.HttpRequest
+import internal.data_access.EnoisConversationCodec
+import internal.data_access.EnoisPosts
+import internal.data_access.EnoisSessionCodec
+import internal.state.EnoisConversationStore
+import internal.state.EnoisPostStore
+import internal.state.EnoisSessionStore
+import internal.state.StateStore
+import java.lang.System
+
+class EnoisConversations {
+    private EnoisPosts posts
+
+    public constructor(EnoisPosts posts) { this.posts = posts }
+
+    public Byte[] handle(StateStore state, EnoisSessionStore sessions, HttpRequest request, String path) {
+        var route = path.substring("/internal/data/v1/conversations".length)
+        var write = route == "/hide" || route == "/unhide"
+        if ((write && request.getMethod() != "POST") || (!write && request.getMethod() != "GET")) {
+            return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.")
+        }
+        if (write && this.posts.panic(EnoisPostStore.from(state))) {
+            return EnoisSessionCodec.error(429, "PANIC_MODE", "Escritas temporariamente bloqueadas pelo modo panico.")
+        }
+        var now = System.currentTimeMillis()
+        var session = resolveEnoisSession(sessions, request, now)
+        if (!session.found() || session.id().isEmpty()) {
+            return EnoisSessionCodec.error(401, "UNAUTHENTICATED", "Sessao invalida ou expirada.")
+        }
+        if (!verifiedEnoisIdentity(session)) {
+            return EnoisSessionCodec.error(403, "EMAIL_NOT_VERIFIED", "Confirme seu e-mail ou ative a verificacao em duas etapas para usar a plataforma.")
+        }
+        var store = EnoisConversationStore.from(state)
+        if (write) { return this.archive(store, session.id(), route == "/unhide", request, now) }
+        if (route.isEmpty() || route == "/archived" || route == "/search" || route == "/unread-count") {
+            var input = EnoisConversationCodec.input(request, route)
+            if (!input.error().isEmpty()) { return EnoisConversationCodec.queryError(input.error()) }
+            if (route == "/unread-count") {
+                return EnoisSessionCodec.commandResponse(200, store.unread(session.id(), input.context()))
+            }
+            return EnoisSessionCodec.commandResponse(200, store.inbox(session.id(), input))
+        }
+        if (!route.matches("/conversation_[A-Za-z0-9_.-]{1,242}(/messages)?")) {
+            return EnoisSessionCodec.error(404, "CONVERSATION_NOT_FOUND", "Conversa nao encontrada.")
+        }
+        var id = route.substring(1)
+        var messages = id.endsWith("/messages")
+        if (messages) { id = id.substring(0, id.length - "/messages".length) }
+        if (!store.participant(session.id(), id)) {
+            return EnoisSessionCodec.error(403, "NOT_PARTICIPANT", "Voce nao participa desta conversa.")
+        }
+        if (!messages) { return EnoisSessionCodec.commandResponse(200, store.detail(session.id(), id)) }
+        var input = EnoisConversationCodec.input(request, "/messages")
+        if (!input.error().isEmpty()) { return EnoisConversationCodec.queryError(input.error()) }
+        return EnoisSessionCodec.commandResponse(200, store.messages(session.id(), id, input))
+    }
+
+    private Byte[] archive(EnoisConversationStore store, String user, Bool restore, HttpRequest request, Long now) {
+        var command = EnoisConversationCodec.archive(request, restore)
+        if (command == null) { return EnoisSessionCodec.error(400, "BAD_REQUEST", "Corpo de conversa invalido.") }
+        if (command.empty()) {
+            return EnoisSessionCodec.error(400, "EMPTY_CONVERSATION_LIST", "Selecione ao menos uma conversa.")
+        }
+        var key = DataCodec.header(request, "Idempotency-Key").trim()
+        if (key.isEmpty() || key.length > 255) {
+            return EnoisSessionCodec.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key obrigatoria.")
+        }
+        var prior = store.prior(user, key, command)
+        if (prior != null) {
+            if (prior.hash() != command.hash()) {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_PAYLOAD_CONFLICT", "Idempotency-Key reutilizada com payload diferente.")
+            }
+            if (prior.status() == "PROCESSING") {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_IN_PROGRESS", "Comando ainda em processamento.")
+            }
+            if (prior.status() == "FAILED") {
+                return EnoisSessionCodec.error(409, "IDEMPOTENCY_FAILED", "Comando anterior falhou.")
+            }
+            return EnoisSessionCodec.commandResponse(prior.code(), prior.body())
+        }
+        return EnoisSessionCodec.commandResponse(200, store.archive(user, key, command, now))
+    }
+}

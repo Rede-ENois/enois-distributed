@@ -93,11 +93,16 @@ and resend use the current MariaDB identity and idempotency tables. The native
 text publication command supports standalone public `INSIGHT` posts without
 attachments. Notification listing, unread counts, and read acknowledgements
 use the same session and domain data in both owners. Native feed listing and
-post readback now cover social posts without attachments, polls, or quoted
-reposts. The listing checks connection visibility, blocks, mutes, private
-channels, deletions, and expiry. It supports topic preferences, community
-membership for `FOR_YOU`, and chronological and trending cursors.
-Development v0.1.13 uses the J6 data JAR while the remaining routes and
+post readback cover social posts without attachments or quoted reposts,
+including polls with viewer-specific selections. Both owners advance the
+first-page `FOR_YOU` marker using the same MariaDB table. The listing checks
+connection visibility, blocks, mutes, private channels, deletions, and expiry.
+It supports topic preferences, community membership for `FOR_YOU`, and
+chronological and trending cursors. Both owners serve inbox, archive, search,
+unread totals, conversation detail, history, and per-viewer archive and
+restore commands. Message history preserves ciphertext, reply visibility,
+and attachment identifiers.
+Development v0.1.14 uses the J6 data JAR while the remaining routes and
 operational cutover are completed.
 [Native verification](05-validation-and-transition.md#native-data-access-rehearsal) ·
 [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
@@ -109,9 +114,12 @@ resend. Native `enois-data` can issue a one-time signup challenge, accept a new
 registration and consume or reissue links created by either data owner.
 The isolated J6 browser rehearsal can opt into the native endpoints via
 `DATA_ENOIS_J6_PREVIEW_ENABLED`. Full frontend acceptance still requires
-feed marker writes, reposts, polls and media enrichment, publication of the
-remaining post types, private and message flows, SSE, and the media paths
-listed in the route contract.
+reposts, poll voting and media enrichment, publication of the remaining
+post types, message sending and other private operations, and the remaining
+route inventory. The 16 mappings shared with J4 are part of that inventory,
+including OAuth, SSE, imports and media transfer. The J0 inventory also lists
+865 mappings under J7. Feed and inbox coverage is a subset of that inventory.
+[Backend route inventory](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/docs/rede-distribuida/j0/rotas.csv)
 
 The platform can delegate bounded PNG thumbnails to trusted media processors.
 The application media cutover also requires its user-owned upload and

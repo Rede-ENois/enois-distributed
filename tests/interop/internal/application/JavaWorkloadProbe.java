@@ -45,13 +45,18 @@ public final class JavaWorkloadProbe {
                 var assignment = Assignment.newBuilder().setAppId("enois-backend").setVersion("0.1.0")
                     .setRevision("test-revision").setGeneration(1).setDataEndpoint("https://data.invalid:443");
                 handoff.assign(assignment.setDataToken(first).build());
-                if (!first.equals(snapshot(socket, digest))) return false;
+                var initial = snapshot(socket, digest);
+                if (!first.equals(initial.lease())) return false;
+                String proof = handoff.ingressProof("192.0.2.1");
                 handoff.assign(assignment.setDataToken(second).build());
-                if (!second.equals(snapshot(socket, digest))) return false;
+                var renewed = snapshot(socket, digest);
+                if (!second.equals(renewed.lease()) || !initial.key().equals(renewed.key())
+                        || proof.isEmpty() || !proof.equals(handoff.ingressProof("192.0.2.1"))) return false;
                 handoff.withdraw();
-                if (snapshot(socket, digest) != null) return false;
+                if (snapshot(socket, digest) != null || !handoff.ingressProof("192.0.2.1").isEmpty()) return false;
                 String expiring = signer.access(grant, "session", 1, 1, System.currentTimeMillis() + 250, "data");
                 handoff.assign(assignment.setDataToken(expiring).build());
+                if (initial.key().equals(snapshot(socket, digest).key())) return false;
                 Thread.sleep(275);
                 if (handoff.assigned() || snapshot(socket, digest) != null) return false;
             }
@@ -62,20 +67,25 @@ public final class JavaWorkloadProbe {
         }
     }
 
-    private static String snapshot(Path socket, String digest) throws IOException {
+    private record Snapshot(String lease, String key) {}
+
+    private static Snapshot snapshot(Path socket, String digest) throws IOException {
         try (var peer = SocketChannel.open(StandardProtocolFamily.UNIX)) {
             peer.connect(UnixDomainSocketAddress.of(socket));
             var input = new DataInputStream(Channels.newInputStream(peer));
             int first = input.read();
             if (first < 0) return null;
-            if (first != 0x45 || input.readUnsignedByte() != 0x4e || input.readUnsignedShort() != 0x4a31
+            if (first != 0x45 || input.readUnsignedByte() != 0x4e || input.readUnsignedShort() != 0x4a32
                 || !input.readUTF().equals("enois-backend") || !input.readUTF().equals("0.1.0")
                 || !input.readUTF().equals(digest) || !input.readUTF().equals("test-revision")
                 || input.readLong() != 1 || !input.readUTF().equals("java-probe") || !input.readUTF().equals("session")
                 || input.readLong() <= System.currentTimeMillis() || !input.readUTF().equals("https://data.invalid:443")) {
                 throw new AssertionError("invalid Java workload context identity");
             }
-            return input.readUTF();
+            String lease = input.readUTF();
+            String key = input.readUTF();
+            if (!key.matches("[0-9a-f]{64}") || input.read() != -1) throw new AssertionError("invalid ingress key frame");
+            return new Snapshot(lease, key);
         }
     }
 }

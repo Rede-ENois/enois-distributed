@@ -5,14 +5,22 @@ import internal.data_access.EnoisFeedCodec
 import internal.data_access.EnoisPosts
 import internal.data_access.EnoisSessionCodec
 import internal.state.EnoisFeedStore
+import internal.state.EnoisPostStore
 import internal.state.EnoisSessionStore
 import internal.state.StateStore
 import java.lang.System
 
 class EnoisFeed {
-    public Byte[] list(StateStore state, EnoisSessionStore sessions, HttpRequest request) {
-        if (request.getMethod() != "GET") {
+    private EnoisPosts posts
+
+    public constructor(EnoisPosts posts) { this.posts = posts }
+
+    public Byte[] handle(StateStore state, EnoisSessionStore sessions, HttpRequest request, Bool write) {
+        if ((write && request.getMethod() != "POST") || (!write && request.getMethod() != "GET")) {
             return EnoisSessionCodec.error(405, "METHOD_NOT_ALLOWED", "Metodo nao permitido.")
+        }
+        if (write && this.posts.panic(EnoisPostStore.from(state))) {
+            return EnoisSessionCodec.error(429, "PANIC_MODE", "Escritas temporariamente bloqueadas pelo modo panico.")
         }
         var now = System.currentTimeMillis()
         var session = resolveEnoisSession(sessions, request, now)
@@ -22,6 +30,18 @@ class EnoisFeed {
         if (!verifiedEnoisIdentity(session)) {
             return EnoisSessionCodec.error(403, "EMAIL_NOT_VERIFIED", "Confirme seu e-mail ou ative a verificacao em duas etapas para usar a plataforma.")
         }
+        var store = EnoisFeedStore.from(state)
+        if (write) {
+            if (request.getBody().size() > 16384) {
+                return EnoisSessionCodec.error(413, "PAYLOAD_TOO_LARGE", "Marcador do feed excede o limite de tamanho.")
+            }
+            var seen = EnoisFeedCodec.seenUntil(request, now)
+            if (seen == null) {
+                return EnoisSessionCodec.error(400, "INVALID_SEEN_UNTIL", "Informe até quando o feed foi visto.")
+            }
+            store.advanceSeen(session.id(), seen, now)
+            return EnoisSessionCodec.commandResponse(204, "")
+        }
         var input = EnoisFeedCodec.input(request)
         if (!input.hasParameters()) {
             return EnoisSessionCodec.error(400, "BAD_REQUEST", "Parametro de consulta invalido.")
@@ -29,6 +49,6 @@ class EnoisFeed {
         if (!input.hasCursor()) {
             return EnoisSessionCodec.error(400, "INVALID_CURSOR", "Cursor invalido.")
         }
-        return EnoisSessionCodec.commandResponse(200, EnoisFeedStore.from(state).page(session.id(), input, now))
+        return EnoisSessionCodec.commandResponse(200, store.page(session.id(), input, now))
     }
 }

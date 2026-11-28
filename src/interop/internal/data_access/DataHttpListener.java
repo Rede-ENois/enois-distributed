@@ -104,9 +104,11 @@ public final class DataHttpListener implements AutoCloseable {
             boolean signupChallenge = path.equals("/internal/data/v1/browser/signup-challenge");
             boolean publish = path.equals("/internal/data/v1/posts");
             boolean post = publish || path.startsWith("/internal/data/v1/posts/");
-            boolean feed = path.equals("/internal/data/v1/feed");
+            boolean feed = path.equals("/internal/data/v1/feed") || path.equals("/internal/data/v1/feed/seen");
             boolean notifications = path.equals("/internal/data/v1/notifications")
                     || path.startsWith("/internal/data/v1/notifications/");
+            boolean conversations = path.equals("/internal/data/v1/conversations")
+                    || path.startsWith("/internal/data/v1/conversations/");
             boolean accountSession = logout || refresh || path.equals("/internal/data/v1/session");
             if (exchange.getRequestURI().getRawQuery() != null) path += "?" + exchange.getRequestURI().getRawQuery();
             HttpResponse response;
@@ -117,10 +119,10 @@ public final class DataHttpListener implements AutoCloseable {
                         request.addHeaders(Header.newBuilder().setName(name).setValue(value));
                     }
                 }
-                if (accountSession || signup || signupChallenge || post || feed || notifications) {
+                if (accountSession || signup || signupChallenge || post || feed || notifications || conversations) {
                     copySingleHeader(exchange, request, "X-Session-Token");
                     if (logout || refresh) copySingleHeader(exchange, request, "X-Enois-Refresh-Token");
-                    if (logout || signup || publish || (notifications && exchange.getRequestMethod().equals("POST"))) {
+                    if (logout || signup || publish || ((notifications || conversations) && exchange.getRequestMethod().equals("POST"))) {
                         copySingleHeader(exchange, request, "Idempotency-Key");
                     }
                 }
