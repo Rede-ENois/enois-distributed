@@ -9,6 +9,7 @@ import internal.data_access.EnoisLogin
 import internal.data_access.EnoisEmailVerification
 import internal.data_access.EnoisSignup
 import internal.data_access.EnoisPosts
+import internal.data_access.EnoisFeed
 import internal.data_access.EnoisNotifications
 import internal.data_access.JobEngine
 import internal.application.LeaseSigner
@@ -17,6 +18,7 @@ import box.Environment
 import internal.state.StateStore
 import internal.state.EnoisSessionStore
 import internal.state.EnoisPostStore
+import internal.state.EnoisFeedStore
 import runtime.protocol.AccessLease
 import runtime.protocol.DataState
 import application.protocol.HttpRequest
@@ -40,6 +42,7 @@ class DataPlane implements DataHttpHandler {
     private EnoisEmailVerification emailVerification
     private EnoisSignup signup
     private EnoisPosts posts
+    private EnoisFeed feed
     private EnoisNotifications notifications
     private Bool browserPreview
     public constructor(StateStore store, String keyFile, String operator, String app, Long leaseMs, Int maxJobs) {
@@ -64,6 +67,7 @@ class DataPlane implements DataHttpHandler {
         this.emailVerification = EnoisEmailVerification(enoisAccount, this.login, this.accessTtlMillis, this.refreshTtlMillis)
         this.signup = EnoisSignup(enoisAccount, factorKey, this.login.smtp())
         this.posts = EnoisPosts(enoisAccount)
+        this.feed = EnoisFeed()
         this.notifications = EnoisNotifications(this.posts)
         this.browserPreview = enoisAccount && Environment.text("DATA_ENOIS_J6_PREVIEW_ENABLED", "false") == "true"
         if (this.browserPreview && !EnoisPostStore.from(this.store).browserTablesPresent()) {
@@ -87,6 +91,7 @@ class DataPlane implements DataHttpHandler {
                     || path == "/internal/data/v1/browser/email/resend" || path == "/internal/data/v1/browser/config"
                     || path == "/internal/data/v1/browser/signup-challenge" || path == "/internal/data/v1/browser/signup"
                     || path == "/internal/data/v1/posts" || path.startsWith("/internal/data/v1/posts/")
+                    || path == "/internal/data/v1/feed"
                     || path == "/internal/data/v1/notifications" || path.startsWith("/internal/data/v1/notifications/")
                     || (this.browserPreview && path == "/internal/data/v1/ready"))
             if (!accountRequest && !path.startsWith(prefix + "/")) { return DataCodec.text(404, "unknown application") }
@@ -147,8 +152,9 @@ class DataPlane implements DataHttpHandler {
                         return this.signup.register(this.store, sessions, request, actor, this.lock)
                     }
                     if (path == "/internal/data/v1/posts") { return this.posts.publish(EnoisPostStore.from(this.store), sessions, request) }
+                    if (path == "/internal/data/v1/feed") { return this.feed.list(this.store, sessions, request) }
                     if (path.startsWith("/internal/data/v1/posts/")) {
-                        return this.posts.read(EnoisPostStore.from(this.store), sessions, request, path.substring("/internal/data/v1/posts/".length))
+                        return this.posts.read(EnoisFeedStore.from(this.store), sessions, request, path.substring("/internal/data/v1/posts/".length))
                     }
                     if (path == "/internal/data/v1/notifications" || path.startsWith("/internal/data/v1/notifications/")) {
                         return this.notifications.handle(this.store, sessions, request, path)

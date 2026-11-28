@@ -98,6 +98,147 @@ def signup_mail_token(relay, expected_origin):
     return parse_qs(url.query)["token"][0]
 
 
+def check_native_feed(request, sql, post_id, other_id, other_client):
+    def page(query="", client=None):
+        options = {"client": client} if client else {}
+        _, body = request("/v1/feed" + query, 200, **options)
+        result = json.loads(body)
+        assert set(result) == {"items", "nextCursor", "lastSeenAt"}
+        return result
+
+    def ids(result):
+        return [item["id"] for item in result["items"]]
+
+    def walk(query):
+        seen = []
+        next_query = query
+        for _ in range(15):
+            result = page(next_query)
+            current = ids(result)
+            assert len(current) == 1 and not set(seen).intersection(current), result
+            seen.extend(current)
+            if result["nextCursor"] is None:
+                return seen
+            next_query = query + "&cursor=" + result["nextCursor"]
+        raise AssertionError("feed pagination never reached its last page")
+
+    rows = [
+        ("feed-tie-a", "j6-user", "INSIGHT", "PUBLIC", 5, "TECNOLOGIA", 10),
+        ("feed-tie-b", "j6-user", "QUESTION", "PUBLIC", 5, "CIENCIA", 10),
+        ("feed-connections", other_id, "INSIGHT", "CONNECTIONS", 7, "EDUCACAO", 9),
+        ("feed-peer", other_id, "PROJECT", "PUBLIC", 3, "TECNOLOGIA", 8),
+        ("feed-community", other_id, "NEWS", "PUBLIC", 1, "TECNOLOGIA", 7),
+        ("feed-channel", other_id, "INSIGHT", "PUBLIC", 100, "TECNOLOGIA", 6),
+        ("feed-expired", other_id, "MOMENT", "PUBLIC", 100, "TECNOLOGIA", 5),
+        ("feed-blocked-topic", other_id, "INSIGHT", "PUBLIC", 0, "POLITICA", 4),
+        ("feed-deleted", other_id, "INSIGHT", "PUBLIC", 100, "TECNOLOGIA", 3),
+    ]
+    values = ",".join(f"('{ident}','{author}','{kind}','{ident}',"
+                      f"DATE_ADD(@feed_start, INTERVAL {elapsed} SECOND),'{visibility}',"
+                      f"{reactions},0,0,0,'ACTIVE','SOCIAL','{topic}')"
+                      for ident, author, kind, visibility, reactions, topic, elapsed in rows)
+    sql("USE j6; SET @feed_start=DATE_SUB(CURRENT_TIMESTAMP,INTERVAL 15 MINUTE);"
+        "INSERT INTO posts (id,author_id,type,content,created_at,visibility,reactions,comments,saves,shares,"
+        f"status,author_identity,topic) VALUES {values};"
+        "INSERT INTO user_preferences (user_id,liked_topics,blocked_topics,updated_at) "
+        "VALUES ('j6-user','CIENCIA','POLITICA',CURRENT_TIMESTAMP);"
+        "INSERT INTO feed_seen_markers (user_id,last_seen_at,updated_at) "
+        "VALUES ('j6-user','2026-03-01 09:00:00',CURRENT_TIMESTAMP);"
+        "INSERT INTO communities (id,name,description,created_by,created_at,updated_at) "
+        "VALUES ('feed-group','Feed fixture','Fixture','j6-user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"
+        "UPDATE posts SET community_id='feed-group' WHERE id IN ('feed-community','feed-channel');"
+        "UPDATE posts SET channel_id='private-feed-channel' WHERE id='feed-channel';"
+        "UPDATE posts SET expires_at=@feed_start WHERE id='feed-expired';"
+        "UPDATE posts SET deleted_at=@feed_start WHERE id='feed-deleted';"
+        "UPDATE posts SET resolved_at=@feed_start,accepted_comment_id='feed-answer' WHERE id='feed-tie-b';"
+        "INSERT INTO reactions (id,post_id,user_id,reaction_type,created_at) "
+        "VALUES ('feed-reaction','feed-peer','j6-user','LIKE',CURRENT_TIMESTAMP),"
+        f"('feed-hidden-reaction','{post_id}','{other_id}','LIKE',CURRENT_TIMESTAMP);"
+        "INSERT INTO saved_posts (id,post_id,user_id,created_at) "
+        "VALUES ('feed-save','feed-community','j6-user',CURRENT_TIMESTAMP),"
+        "('feed-private-save','feed-channel','j6-user',CURRENT_TIMESTAMP);")
+
+    assert ids(page()) == ["feed-tie-b", post_id, "feed-tie-a"]
+    assert page()["lastSeenAt"] == "2026-03-01T09:00:00Z"
+    assert page("?tab=ALL")["lastSeenAt"] is None
+    assert set(ids(page("?tab=ALL"))) == {post_id, "feed-tie-a", "feed-tie-b", "feed-peer", "feed-community"}
+    assert "feed-connections" in ids(page("?tab=ALL", other_client))
+    assert ids(page("?tab=PROJECTS")) == ["feed-peer"]
+    assert ids(page("?tab=UNSEEN")) == ["feed-community"]
+    interacted = page("?tab=INTERACTED")
+    assert ids(interacted) == ["feed-peer", "feed-community"]
+    assert interacted["items"][0]["currentUserReaction"] == "LIKE"
+    assert interacted["items"][0]["reactionSummary"] == {"LIKE": 1}
+    assert interacted["items"][1]["community"] == {"id": "feed-group", "name": "Feed fixture", "joined": False}
+    question = page("?tab=ALL&type=INSIGHT&type=PROJECT,QUESTION&resolved=true")["items"]
+    assert len(question) == 1 and question[0]["type"] == "QUESTION" and question[0]["resolved"]
+    assert question[0]["acceptedCommentId"] == "feed-answer"
+    assert walk("?tab=ALL&type=QUESTION,INSIGHT&limit=1") == [post_id, "feed-tie-b", "feed-tie-a", "feed-blocked-topic"]
+    assert walk("?tab=TRENDING&limit=1") == ["feed-tie-b", "feed-tie-a", "feed-peer", "feed-community",
+                                             post_id, "feed-blocked-topic"]
+    first = page("?limit=1")
+    assert ids(first) == [post_id] and first["items"][0]["tags"] == ["fixture"]
+    assert page("?limit=1&cursor=" + first["nextCursor"])["lastSeenAt"] is None
+    assert ids(page("?limit=1&cursor=" + first["items"][0]["createdAt"])) == ["feed-tie-b"]
+    for params, code in [("tab=invalid", "BAD_REQUEST"), ("type=INSIGHT,UNKNOWN", "BAD_REQUEST"),
+                         ("limit=word", "BAD_REQUEST"), ("resolved=maybe", "BAD_REQUEST"),
+                         ("cursor=bad!", "INVALID_CURSOR"), ("tab=TRENDING&cursor=bad!", "INVALID_CURSOR")]:
+        _, body = request("/feed?" + params, 400)
+        assert json.loads(body)["code"] == code
+
+    sql("USE j6; INSERT INTO user_connections (requester_user_id,receiver_user_id,status,created_at) "
+        f"VALUES ('{other_id}','j6-user','ACCEPTED',CURRENT_TIMESTAMP);")
+    assert "feed-connections" in ids(page("?tab=RECENT"))
+    assert "feed-community" not in ids(page())
+    sql("USE j6; INSERT INTO community_members (community_id,user_id,role,joined_at) "
+        "VALUES ('feed-group','j6-user','MEMBER',CURRENT_TIMESTAMP);")
+    assert "feed-community" in ids(page()) and "feed-channel" not in ids(page())
+    sql("USE j6; INSERT INTO user_mutes (muter_id,muted_id,created_at,expires_at) "
+        f"VALUES ('j6-user','{other_id}',CURRENT_TIMESTAMP,DATE_SUB(CURRENT_TIMESTAMP,INTERVAL 1 MINUTE));")
+    assert "feed-connections" in ids(page())
+    sql(f"UPDATE j6.user_mutes SET expires_at=NULL WHERE muter_id='j6-user' AND muted_id='{other_id}'")
+    muted = page("?tab=ALL")
+    assert ids(muted) == [post_id, "feed-tie-b", "feed-tie-a"] and muted["items"][0]["reactionSummary"] == {}
+    sql(f"DELETE FROM j6.user_mutes WHERE muter_id='j6-user' AND muted_id='{other_id}';"
+        "INSERT INTO j6.user_blocks (blocker_id,blocked_id,created_at) "
+        f"VALUES ('{other_id}','j6-user',CURRENT_TIMESTAMP);")
+    assert ids(page("?tab=ALL")) == [post_id, "feed-tie-b", "feed-tie-a"]
+    request("/feed/posts/feed-peer", 404)
+    sql(f"DELETE FROM j6.user_blocks WHERE blocker_id='{other_id}' AND blocked_id='j6-user'")
+    request("/feed/posts/feed-channel", 404)
+    request("/feed/posts/feed-connections", 200)
+    _, other_post = request("/feed/posts/feed-peer", 200)
+    assert json.loads(other_post)["type"] == "PROJECT"
+    sql("USE j6; INSERT INTO posts (id,author_id,type,content,created_at,visibility,reactions,comments,saves,shares,"
+        "status,author_identity,topic,page_html) VALUES "
+        "('feed-article','j6-user','ARTICLE','Article summary',CURRENT_TIMESTAMP,'PUBLIC',0,0,0,0,'ACTIVE','SOCIAL',"
+        "'TECNOLOGIA',NULL),"
+        "('feed-page','j6-user','PAGE','Page title',CURRENT_TIMESTAMP,'PUBLIC',0,0,0,0,'ACTIVE','SOCIAL',"
+        "'TECNOLOGIA','<p>Page fixture</p>');"
+        "INSERT INTO articles (post_id,body,created_at) VALUES ('feed-article','Article fixture',CURRENT_TIMESTAMP);")
+    articles = page("?tab=ALL&type=ARTICLE,PAGE")["items"]
+    assert {item["id"] for item in articles} == {"feed-article", "feed-page"}
+    assert all(item["pageHtml"] is None and item["articleBody"] is None for item in articles)
+    _, article = request("/feed/posts/feed-article", 200)
+    assert json.loads(article)["articleBody"] == "Article fixture"
+    _, html_page = request("/feed/posts/feed-page", 200)
+    assert json.loads(html_page)["pageHtml"] == "<p>Page fixture</p>"
+
+    sql("USE j6; DELETE FROM user_connections WHERE "
+        f"requester_user_id='{other_id}' AND receiver_user_id='j6-user';"
+        "INSERT INTO blogs (id,user_id,slug,title,created_at,updated_at) "
+        f"VALUES ('feed-blog','{other_id}','feed-blog','Blog fixture',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"
+        "INSERT INTO posts (id,author_id,type,content,created_at,visibility,reactions,comments,saves,shares,"
+        "status,author_identity,topic) VALUES "
+        f"('feed-blog-post','{other_id}','BLOG','Blog fixture',CURRENT_TIMESTAMP,'PUBLIC',0,0,0,0,"
+        "'ACTIVE','SOCIAL','TECNOLOGIA');")
+    assert "feed-blog-post" not in ids(page())
+    sql("INSERT INTO j6.blog_subscriptions (id,blog_id,user_id,created_at) "
+        "VALUES ('feed-subscription','feed-blog','j6-user',CURRENT_TIMESTAMP)")
+    assert "feed-blog-post" in ids(page())
+    assert "feed-blog-post" not in ids(page("?tab=ALL"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("runtime", "replica-jar", "data-jar", "java", "etcd"):
@@ -408,8 +549,7 @@ def main():
         request("/notifications/unread-summary", 401, client=bare)
         request("/notifications/notice-social/read", 405, client=bare)
         request("/notifications/notice-social/archive", 404, "POST", b"", client=bare)
-        if not args.native_mariadb:
-            request("/feed", 401, client=bare)
+        request("/feed", 401, client=bare)
 
         registration_jar = CookieJar()
         registration = build_opener(HTTPSHandler(context=public), HTTPCookieProcessor(registration_jar))
@@ -524,9 +664,8 @@ def main():
         writes, result = request("/feed/posts", 201, "POST", publication, idem)
         post_id = json.loads(result)["id"]
         post = "/feed/posts/" + post_id
-        if not args.native_mariadb:
-            _, feed = request("/v1/feed?tab=RECENT&limit=1&type=INSIGHT", 200)
-            assert [item["id"] for item in json.loads(feed)["items"]] == [post_id]
+        _, feed = request("/v1/feed?tab=RECENT&limit=1&type=INSIGHT", 200)
+        assert [item["id"] for item in json.loads(feed)["items"]] == [post_id]
         if args.native_mariadb:
             assert re.fullmatch(r"post_[a-f0-9]{32}", post_id)
             _, long_view = request(post, 200)
@@ -544,6 +683,7 @@ def main():
                 f" WHERE id='{post_id}'")
             request(post, 404, client=bare)
             sql(f"UPDATE j6.posts SET expires_at=NULL WHERE id='{post_id}'")
+            check_native_feed(request, sql, post_id, registration_id, registration)
         writer = writes["X-Enois-Worker"]
         other, = initial - {writer}
 
@@ -569,6 +709,13 @@ def main():
             return after_failure == {other, spare}
 
         wait_until(replacement, "spare replaces the stopped Java process", timeout=60)
+        if args.native_mariadb:
+            def spare_feed():
+                headers, body = request("/feed?tab=ALL&type=QUESTION", 200)
+                assert [item["id"] for item in json.loads(body)["items"]] == ["feed-tie-b"]
+                return headers["X-Enois-Worker"] == spare
+
+            wait_until(spare_feed, "native feed remains visible through the spare replica")
         _, replay = request("/feed/posts", 201, "POST", publication, idem)
         assert replay == result
         request("/feed/posts", 409, "POST", publication.replace(b"ensaio", b"outro"), idem)
@@ -582,11 +729,13 @@ def main():
             request("/auth/login", 200, "POST",
                     json.dumps({"email": account, "password": password}).encode(), auth_headers)
             request("/auth/me", 200)
+            author_posts = "SELECT COUNT(*) FROM j6.posts WHERE author_id='j6-user'"
+            before_failure = sql(author_posts).strip()
             sql("CREATE TRIGGER j6.outbox_failure BEFORE INSERT ON j6.outbox_events FOR EACH ROW "
                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture forced failure'")
             failed_idem = auth_headers | {"Idempotency-Key": "publication-db-failure"}
             request("/feed/posts", 503, "POST", publication.replace(b"ensaio", b"rollback"), failed_idem)
-            assert sql("SELECT COUNT(*) FROM j6.posts WHERE author_id='j6-user'").strip() == "1"
+            assert sql(author_posts).strip() == before_failure
             assert sql("SELECT COUNT(*) FROM j6.idempotency_keys WHERE idempotency_key='publication-db-failure'").strip() == "0"
             sql("DROP TRIGGER j6.outbox_failure")
         stop("data")
@@ -614,6 +763,8 @@ def main():
                 raise AssertionError(f"{failure}. Last response: {rollback_error}") from failure
             _, rollback_post = request(post, 200)
             assert json.loads(rollback_post)["id"] == post_id
+            _, rollback_feed = request("/feed?tab=ALL&type=QUESTION", 200)
+            assert [item["id"] for item in json.loads(rollback_feed)["items"]] == ["feed-tie-b"]
             _, rollback_replay = request("/feed/posts", 201, "POST", publication, idem)
             assert rollback_replay == result and sql("USE j6;" + count_query).strip() == "1"
             _, rollback_notice = request(read_path, 200, "POST", b"", read_headers)
@@ -633,8 +784,7 @@ def main():
             count = counts.splitlines()[1].strip()
         assert count == "1", "publication produced more than one outbox event"
         owner = "native MariaDB" if args.native_mariadb else "Java/H2"
-        feed_checked = ", feed listing" if not args.native_mariadb else ""
-        print(f"Browser acceptance with {owner} passed: signup, sessions, notifications{feed_checked}, publication and spare takeover")
+        print(f"Browser acceptance with {owner} passed: signup, sessions, notifications, feed listing, publication and spare takeover")
     finally:
         if proxy is not None:
             proxy.shutdown()

@@ -45,7 +45,11 @@ the semantics required for future integration.
   The data owner applies the existing signup guards and sends mail over SMTP.
   Native Data Access implements the same registration and verification
   operations. Both owners support notification reads and acknowledgements.
-  The Java compatibility owner also serves the existing ranked feed query.
+  Both owners serve authenticated `GET /feed`. The native owner uses the
+  existing session and MariaDB tables and returns `items`, `nextCursor`, and
+  `lastSeenAt` for the first `FOR_YOU` page. Native listing and post readback
+  cover social posts without attachments, polls, or quoted reposts. The `FOR_YOU`
+  merge of pure reposts and feed marker writes still need a native implementation.
 - For session writes and signup reads, the gateway discards inbound `X-Enois-*`
   headers and supplies the TCP peer address. The assigned worker authenticates
   that address to Java using the current data grant and the pinned HTTPS listener.

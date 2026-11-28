@@ -90,12 +90,15 @@ headers. The native adapter's generic `/v1/apps/` operations exercise storage an
 task recovery. Native password login, session lookup, refresh rotation, logout,
 second-factor issuance and verification, registration, and email confirmation
 and resend use the current MariaDB identity and idempotency tables. The native
-text slice supports individual reads and writes of standalone public
-`INSIGHT` posts without attachments. Notification listing, unread counts, and
-read acknowledgements use the same session and domain data in both owners.
-Feed listing uses the existing Java query while the native feed is migrated.
-The development deployment uses the J6 data JAR while the remaining routes
-and operational cutover are completed.
+text publication command supports standalone public `INSIGHT` posts without
+attachments. Notification listing, unread counts, and read acknowledgements
+use the same session and domain data in both owners. Native feed listing and
+post readback now cover social posts without attachments, polls, or quoted
+reposts. The listing checks connection visibility, blocks, mutes, private
+channels, deletions, and expiry. It supports topic preferences, community
+membership for `FOR_YOU`, and chronological and trending cursors.
+Development v0.1.13 uses the J6 data JAR while the remaining routes and
+operational cutover are completed.
 [Native verification](05-validation-and-transition.md#native-data-access-rehearsal) ·
 [Current replica client](https://github.com/Rede-ENois/enois-backend/blob/feat/distributed-cp/src/main/java/com/socialcoisa/replica/ClienteDados.java) ·
 [Replica compatibility contract](03-integration-contracts.md#java-integration-slice)
@@ -106,8 +109,9 @@ resend. Native `enois-data` can issue a one-time signup challenge, accept a new
 registration and consume or reissue links created by either data owner.
 The isolated J6 browser rehearsal can opt into the native endpoints via
 `DATA_ENOIS_J6_PREVIEW_ENABLED`. Full frontend acceptance still requires
-native feed listing, the remaining post types and enrichment, private and
-message flows, SSE, and the media paths listed in the route contract.
+feed marker writes, reposts, polls and media enrichment, publication of the
+remaining post types, private and message flows, SSE, and the media paths
+listed in the route contract.
 
 The platform can delegate bounded PNG thumbnails to trusted media processors.
 The application media cutover also requires its user-owned upload and

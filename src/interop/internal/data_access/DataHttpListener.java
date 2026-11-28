@@ -104,6 +104,7 @@ public final class DataHttpListener implements AutoCloseable {
             boolean signupChallenge = path.equals("/internal/data/v1/browser/signup-challenge");
             boolean publish = path.equals("/internal/data/v1/posts");
             boolean post = publish || path.startsWith("/internal/data/v1/posts/");
+            boolean feed = path.equals("/internal/data/v1/feed");
             boolean notifications = path.equals("/internal/data/v1/notifications")
                     || path.startsWith("/internal/data/v1/notifications/");
             boolean accountSession = logout || refresh || path.equals("/internal/data/v1/session");
@@ -116,7 +117,7 @@ public final class DataHttpListener implements AutoCloseable {
                         request.addHeaders(Header.newBuilder().setName(name).setValue(value));
                     }
                 }
-                if (accountSession || signup || signupChallenge || post || notifications) {
+                if (accountSession || signup || signupChallenge || post || feed || notifications) {
                     copySingleHeader(exchange, request, "X-Session-Token");
                     if (logout || refresh) copySingleHeader(exchange, request, "X-Enois-Refresh-Token");
                     if (logout || signup || publish || (notifications && exchange.getRequestMethod().equals("POST"))) {

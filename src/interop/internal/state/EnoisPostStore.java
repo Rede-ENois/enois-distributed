@@ -30,19 +30,16 @@ public final class EnoisPostStore {
                   'known_devices', 'pending_signups', 'password_reset_tokens', 'email_verification_tokens',
                   'signup_challenge_nonces', 'posts', 'post_tags', 'post_media', 'post_reposts', 'reactions',
                   'user_blocks', 'user_mutes', 'parental_links', 'system_flags', 'outbox_events', 'notifications',
-                  'corporate_profiles', 'communities', 'groups', 'events', 'event_attendees'
+                  'corporate_profiles', 'communities', 'groups', 'events', 'event_attendees',
+                  'articles', 'user_connections', 'user_preferences', 'feed_seen_markers', 'community_members',
+                  'blog_subscriptions', 'blogs', 'comments', 'saved_posts'
                 )
                 """); var row = lookup.executeQuery()) {
-            return row.next() && row.getInt(1) == 30;
+            return row.next() && row.getInt(1) == 39;
         } catch (SQLException failure) { throw unavailable(); }
     }
 
-    public String read(String id, String viewer, long now) {
-        try { return view(id, viewer, now, true); }
-        catch (SQLException failure) { throw unavailable(); }
-    }
-
-    private String view(String id, String viewer, long now, boolean read) throws SQLException {
+    private String published(String id, long now) throws SQLException {
         try (var lookup = connection.prepareStatement("""
                 SELECT p.*, u.id AS profile_id, u.username, u.name, u.social_name, u.nickname, u.avatar,
                        u.badge, u.avatar_frame, u.headline,
@@ -58,21 +55,26 @@ public final class EnoisPostStore {
             lookup.setString(1, id);
             lookup.setTimestamp(2, new Timestamp(now));
             try (var row = lookup.executeQuery()) {
-                if (!row.next() || (!viewer.isEmpty() && hidden(viewer, row.getString("author_id"), now))) return "";
-                boolean hiddenIdentity = row.getBoolean("banned") || row.getString("profile_id") == null;
-                String badge = hiddenIdentity ? null : row.getString("badge");
-                return EnoisPostCodec.json(EnoisPostCodec.view(row.getString("id"), row.getString("author_id"),
-                        hiddenIdentity ? null : row.getString("username"), hiddenIdentity ? "Usuário" : displayName(row),
-                        hiddenIdentity ? null : row.getString("avatar"), badge == null ? List.of() : List.of(badge),
-                        hiddenIdentity ? null : row.getString("avatar_frame"), hiddenIdentity ? null : row.getString("headline"),
-                        row.getString("content"), row.getString("topic"), tags(id), time(row, "created_at"),
-                        time(row, "edited_at"), time(row, "expires_at"),
-                        Map.of("reactions", row.getInt("reactions"), "comments", row.getInt("comments"),
-                               "saves", row.getInt("saves"), "shares", row.getInt("shares"), "reposts", row.getInt("reposts")),
-                        read && !viewer.isEmpty() ? viewerReaction(id, viewer) : null,
-                        read ? reactionSummary(id) : null, read && !viewer.isEmpty() && reposted(id, viewer)));
+                return row.next() ? EnoisPostCodec.json(projection(row, tags(id), null, null, false)) : "";
             }
         }
+    }
+
+    static Map<String, Object> projection(ResultSet row, List<String> tags, String reaction,
+                                           Map<String, Long> reactionSummary, boolean reposted) throws SQLException {
+        boolean hiddenIdentity = row.getBoolean("banned") || row.getString("profile_id") == null;
+        String badge = hiddenIdentity ? null : row.getString("badge");
+        var view = EnoisPostCodec.view(row.getString("id"), row.getString("author_id"),
+                hiddenIdentity ? null : row.getString("username"), hiddenIdentity ? "Usuário" : displayName(row),
+                hiddenIdentity ? null : row.getString("avatar"), badge == null ? List.of() : List.of(badge),
+                hiddenIdentity ? null : row.getString("avatar_frame"), hiddenIdentity ? null : row.getString("headline"),
+                row.getString("content"), row.getString("topic"), tags, time(row, "created_at"),
+                time(row, "edited_at"), time(row, "expires_at"),
+                Map.of("reactions", row.getInt("reactions"), "comments", row.getInt("comments"),
+                        "saves", row.getInt("saves"), "shares", row.getInt("shares"), "reposts", row.getInt("reposts")),
+                reaction, reactionSummary, reposted);
+        view.put("type", row.getString("type"));
+        return view;
     }
 
     private static String displayName(ResultSet row) throws SQLException {
@@ -90,55 +92,6 @@ public final class EnoisPostStore {
                 while (rows.next()) result.add(rows.getString(1));
                 return result;
             }
-        }
-    }
-
-    private boolean hidden(String viewer, String author, long now) throws SQLException {
-        try (var lookup = connection.prepareStatement("""
-                SELECT EXISTS (SELECT 1 FROM user_blocks
-                  WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?))
-                  OR EXISTS (SELECT 1 FROM user_mutes WHERE muter_id = ? AND muted_id = ?
-                             AND (expires_at IS NULL OR expires_at > ?))
-                """)) {
-            lookup.setString(1, viewer);
-            lookup.setString(2, author);
-            lookup.setString(3, author);
-            lookup.setString(4, viewer);
-            lookup.setString(5, viewer);
-            lookup.setString(6, author);
-            lookup.setTimestamp(7, new Timestamp(now));
-            try (var row = lookup.executeQuery()) { return row.next() && row.getBoolean(1); }
-        }
-    }
-
-    private Map<String, Long> reactionSummary(String id) throws SQLException {
-        try (var lookup = connection.prepareStatement("""
-                SELECT reaction_type, COUNT(*) FROM reactions WHERE post_id = ? GROUP BY reaction_type
-                """)) {
-            lookup.setString(1, id);
-            try (var rows = lookup.executeQuery()) {
-                var result = new LinkedHashMap<String, Long>();
-                while (rows.next()) result.put(rows.getString(1), rows.getLong(2));
-                return result;
-            }
-        }
-    }
-
-    private String viewerReaction(String id, String viewer) throws SQLException {
-        try (var lookup = connection.prepareStatement("""
-                SELECT reaction_type FROM reactions WHERE post_id = ? AND user_id = ?
-                """)) {
-            lookup.setString(1, id);
-            lookup.setString(2, viewer);
-            try (var row = lookup.executeQuery()) { return row.next() ? row.getString(1) : null; }
-        }
-    }
-
-    private boolean reposted(String id, String viewer) throws SQLException {
-        try (var lookup = connection.prepareStatement("SELECT 1 FROM post_reposts WHERE post_id = ? AND user_id = ?")) {
-            lookup.setString(1, id);
-            lookup.setString(2, viewer);
-            try (var row = lookup.executeQuery()) { return row.next(); }
         }
     }
 
@@ -211,7 +164,7 @@ public final class EnoisPostStore {
             }
             writeTags(id, input.cleanTags());
             writeOutbox(id, now);
-            String reply = view(id, "", now, false);
+            String reply = published(id, now);
             if (reply.isEmpty()) throw new SQLException("published post does not match the text contract");
             EnoisCommandSql.complete(connection, author, ROUTE, key, hash, reply, now);
             connection.commit();

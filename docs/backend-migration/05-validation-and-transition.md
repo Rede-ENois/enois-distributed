@@ -38,11 +38,15 @@ The Java/H2 regression passed on the same platform build. A representative
 development database, the real frontend, and the deployment handoff remain
 separate acceptance checks.
 
-The feed and notifications rehearsals passed with the Java/H2 and native
-MariaDB owners. The Java run checked authenticated feed listing. Both checked
-notification contexts, blocks, mutes, groups and events, pagination with
-timestamp ties, and read acknowledgements. The native-to-Java rollback also
-replayed a notification acknowledgement with the same idempotency key.
+The November 28, 2026 rehearsal checked authenticated feed listing with
+both owners. The native run on disposable MariaDB 13.0.2 checked equal-time
+and trending cursor boundaries, topic and type filters, the first-page seen
+marker, connection and community visibility, and exclusion of private-channel,
+deleted, and expired posts. It read article bodies and page HTML on the detail
+route and checked feed access after a spare replica took over and after
+rollback to the Java owner. Both owners also passed the notification context,
+pagination, and acknowledgement checks. The native-to-Java rollback replayed
+an acknowledgement with the same idempotency key.
 
 The rollback rehearsal also passed with MariaDB at UTC−03:00 and both data
 owners using UTC JDBC sessions. After native Data Access stopped, the Java

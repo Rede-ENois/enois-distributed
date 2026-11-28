@@ -4,6 +4,7 @@ import application.protocol.HttpRequest
 import box.Environment
 import internal.data_access.DataCodec
 import internal.data_access.EnoisPostCodec
+import internal.state.EnoisFeedStore
 import internal.data_access.EnoisSessionCodec
 import internal.state.EnoisPostStore
 import internal.state.EnoisSessionRow
@@ -26,7 +27,7 @@ class EnoisPosts {
         this.cooldown = (seconds as Long) * 1000L
     }
 
-    public Byte[] read(EnoisPostStore posts, EnoisSessionStore sessions, HttpRequest request, String id) {
+    public Byte[] read(EnoisFeedStore posts, EnoisSessionStore sessions, HttpRequest request, String id) {
         if (request.getMethod() != "GET") { return this.method() }
         if (!id.matches("[A-Za-z0-9_.-]{1,255}")) { return this.notFound() }
         var now = System.currentTimeMillis()
