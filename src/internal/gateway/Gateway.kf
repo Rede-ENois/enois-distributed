@@ -70,8 +70,8 @@ class Gateway {
             if (this.closed.compareAndSet(false, true)) {
                 this.router.close()
                 this.stopped.countDown()
-                this.http.close()
-                this.tunnel.close()
+                // Let awakened polls send the router's terminal status before closing their transport.
+                try { this.tunnel.closeGracefully() } finally { this.http.close() }
             }
         } finally { this.lifecycle.unlock() }
     }

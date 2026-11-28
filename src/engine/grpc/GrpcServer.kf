@@ -13,7 +13,6 @@ import engine.grpc.RawGrpcServer
 import engine.grpc.UnaryHandler
 import io.grpc.stub.StreamObserver
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 // Adapts a bytes handler: the reply is OK plus the payload it returns, and a
 // thrown failure becomes UNKNOWN (2) carrying the message.
@@ -159,18 +158,25 @@ class GrpcServer {
     }
 
     // Cancels in-flight calls. Safe to repeat; waits at most two seconds for release.
-    Bool close() {
+    Bool close() { return this.stop(false) }
+
+    // Stops admission, lets active calls report their terminal status, then cancels stragglers.
+    Bool closeGracefully() { return this.stop(true) }
+
+    private Bool stop(Bool graceful) {
         var current = this.server
         this.closed = true
         if (current == null) {
             return true
         }
-        current.shutdownNow()
-        try {
-            return current.awaitTermination(2000L, TimeUnit.MILLISECONDS)
-        } catch (String interrupted) {
-            return false
+        var remainingMillis = 2000L
+        if (graceful) {
+            current.shutdown()
+            if (RawGrpcServer.awaitTermination(current, 1000L)) { return true }
+            remainingMillis = 1000L
         }
+        current.shutdownNow()
+        return RawGrpcServer.awaitTermination(current, remainingMillis)
     }
 }
 
