@@ -275,3 +275,8 @@ versions in sync, and use the milestone plan to guide scope.
 | [gRPC engine](docs/engine/README.md) | Work with transport APIs, credentials, balancing, and interoperability limits. |
 | [Implementation plan](docs/planning/plan.md) | Follow the delivery milestones and their success criteria. |
 | [Backlog](docs/planning/backlog.md) | Find the next implementation tasks. |
+
+## License
+
+GPL-3.0. The software is provided **"as is"**, with no warranty and no liability of the maintainers
+for how third parties use it — see [`DISCLAIMER.md`](DISCLAIMER.md).
